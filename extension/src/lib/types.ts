@@ -34,6 +34,14 @@ export interface ShortLinkCreateResponse {
   clicks_count: number;
 }
 
+export interface LiveCartPushItem {
+  product_name: string;
+  product_url: string;
+  affiliate_url?: string | null;
+  sale_price_note?: string | null;
+  gift_note?: string | null;
+}
+
 export type ExtensionMessage =
   | { type: "TOGGLE_COMMISSION_OVERLAY"; enabled: boolean }
   | { type: "OPEN_LIVE_CART_MODAL" }
@@ -47,4 +55,8 @@ export type ExtensionMessage =
       type: "CREATE_FAST_SHORT_LINK";
       originalUrl: string;
       subId?: string;
+    }
+  | {
+      type: "PUSH_LIVE_CART_ITEMS";
+      items: LiveCartPushItem[];
     };

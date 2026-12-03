@@ -15,9 +15,11 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.redis import close_redis, get_redis, init_redis
 from app.routers.auth import router as auth_router
+from app.routers.live import router as live_router
 from app.routers.payment import router as payment_router
 from app.routers.tools import redirect_router as shortlink_redirect_router
 from app.routers.tools import router as tools_router
+from app.routers.video import router as video_router
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +91,8 @@ def create_application() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(payment_router)
     app.include_router(tools_router)
+    app.include_router(live_router)
+    app.include_router(video_router)
     app.include_router(shortlink_redirect_router)
     app.include_router(api_router, prefix=settings.API_V1_PREFIX)
 

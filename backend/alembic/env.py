@@ -11,6 +11,8 @@ from app.core.database import Base
 
 # Import all canonical SQLAlchemy models so Alembic autogenerate discovers every table
 from app.models import (  # noqa: F401
+    LiveCartItem,
+    LiveSession,
     ShopeeAccount,
     ShortLink,
     ToolUsageLog,

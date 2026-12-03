@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
 
 if TYPE_CHECKING:
+    from app.models.live import LiveSession
     from app.models.shopee_account import ShopeeAccount
     from app.models.short_link import ShortLink
     from app.models.tool_usage_log import ToolUsageLog
@@ -62,6 +63,10 @@ class User(Base):
         cascade="all, delete-orphan",
     )
     tool_usage_logs: Mapped[list["ToolUsageLog"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    live_sessions: Mapped[list["LiveSession"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
     )

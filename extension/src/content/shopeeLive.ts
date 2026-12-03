@@ -492,6 +492,7 @@ function renderLiveExporterModal(): void {
           <div class="count" id="ah-summary">0 sản phẩm</div>
           <div class="btn-group">
             <button type="button" class="btn" id="ah-copy-links">Copy danh sách Link sản phẩm</button>
+            <button type="button" class="btn" id="ah-push-live">Đẩy vào phiên Live AffiliateHub</button>
             <button type="button" class="btn btn-primary" id="ah-export-csv">Xuất file CSV / Excel</button>
           </div>
         </div>
@@ -504,6 +505,7 @@ function renderLiveExporterModal(): void {
   const tableContainer = shadow.getElementById("ah-table-container");
   const summaryEl = shadow.getElementById("ah-summary");
   const copyBtn = shadow.getElementById("ah-copy-links") as HTMLButtonElement | null;
+  const pushLiveBtn = shadow.getElementById("ah-push-live") as HTMLButtonElement | null;
   const exportBtn = shadow.getElementById("ah-export-csv") as HTMLButtonElement | null;
 
   let currentFiltered: CapturedLiveItem[] = [];
@@ -514,6 +516,7 @@ function renderLiveExporterModal(): void {
     summaryEl.textContent = `Hiển thị ${currentFiltered.length} / ${capturedRawItems.length} gói dữ liệu đã bắt (${getUniqueCount()} SP duy nhất)`;
 
     if (copyBtn) copyBtn.disabled = currentFiltered.length === 0;
+    if (pushLiveBtn) pushLiveBtn.disabled = currentFiltered.length === 0;
     if (exportBtn) exportBtn.disabled = currentFiltered.length === 0;
 
     if (currentFiltered.length === 0) {
@@ -637,6 +640,45 @@ function renderLiveExporterModal(): void {
   exportBtn?.addEventListener("click", () => {
     if (currentFiltered.length === 0) return;
     exportLiveCartCsv(currentFiltered);
+  });
+
+  pushLiveBtn?.addEventListener("click", () => {
+    if (currentFiltered.length === 0) return;
+    pushLiveBtn.disabled = true;
+    pushLiveBtn.textContent = "Đang đồng bộ...";
+
+    const itemsPayload = currentFiltered.map((item) => ({
+      product_name: item.name,
+      product_url: item.cleanUrl,
+      affiliate_url: item.cleanUrl,
+      sale_price_note: item.priceVnd > 0 ? formatVnd(item.priceVnd) : null,
+      gift_note:
+        item.commissionRatePercent > 0 ? `HH ${item.commissionRatePercent}%` : null,
+    }));
+
+    chrome.runtime.sendMessage(
+      {
+        type: "PUSH_LIVE_CART_ITEMS",
+        items: itemsPayload,
+      },
+      (res?: { ok: boolean; count?: number; error?: string }) => {
+        pushLiveBtn.disabled = currentFiltered.length === 0;
+        if (chrome.runtime.lastError || !res?.ok) {
+          const errText =
+            chrome.runtime.lastError?.message ||
+            res?.error ||
+            "Không thể đồng bộ lên AffiliateHub";
+          if (summaryEl) summaryEl.textContent = errText;
+          pushLiveBtn.textContent = "Đẩy vào phiên Live AffiliateHub";
+          return;
+        }
+        const pushedCount = res.count ?? itemsPayload.length;
+        pushLiveBtn.textContent = `✓ Đã đẩy ${pushedCount} SP lên Web!`;
+        window.setTimeout(() => {
+          pushLiveBtn.textContent = "Đẩy vào phiên Live AffiliateHub";
+        }, 2600);
+      }
+    );
   });
 
   shadow.getElementById("ah-close")?.addEventListener("click", closeLiveModal);

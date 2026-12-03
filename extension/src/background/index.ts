@@ -174,6 +174,29 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    if (message.type === "PUSH_LIVE_CART_ITEMS") {
+      void (async () => {
+        try {
+          const token = await extensionStorage.getAccessToken();
+          if (!token) {
+            sendResponse({
+              ok: false,
+              error: "Vui lòng đăng nhập Extension trước khi đẩy vào Giỏ Live AffiliateHub.",
+            });
+            return;
+          }
+          const created = await extensionApi.pushLiveCartItems(message.items, token);
+          sendResponse({ ok: true, count: created.length });
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "Không thể đồng bộ giỏ Live lên hệ thống",
+          });
+        }
+      })();
+      return true;
+    }
+
     return false;
   }
 );

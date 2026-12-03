@@ -1,6 +1,7 @@
 import type {
   AuthUser,
   CommissionResult,
+  LiveCartPushItem,
   LoginResponse,
   ShortLinkCreateResponse,
 } from "@/lib/types";
@@ -77,6 +78,16 @@ export const extensionApi = {
           original_url: originalUrl,
           sub_id: subId,
         }),
+      },
+      token
+    ),
+
+  pushLiveCartItems: (items: LiveCartPushItem[], token: string) =>
+    requestJson<Array<{ id: string }>>(
+      "/api/live/items",
+      {
+        method: "POST",
+        body: JSON.stringify({ items }),
       },
       token
     ),
