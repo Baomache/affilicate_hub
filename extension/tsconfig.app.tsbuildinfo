@@ -1,0 +1,1 @@
+{"root":["./src/vite-env.d.ts","./src/background/index.ts","./src/content/liveinterceptor.ts","./src/content/shopeelive.ts","./src/content/shopeeproduct.ts","./src/lib/api.ts","./src/lib/storage.ts","./src/lib/types.ts","./src/popup/popup.tsx","./src/popup/main.tsx"],"version":"5.6.3"}
