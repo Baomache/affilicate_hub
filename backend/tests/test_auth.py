@@ -138,7 +138,10 @@ async def test_google_login_auto_creates_user_with_10000_points() -> None:
                 transport=ASGITransport(app=app),
                 base_url="http://test",
             ) as ac:
-                resp = await ac.post("/api/auth/google", json={"id_token": "mock-google-token"})
+                resp = await ac.post(
+                    "/api/auth/google",
+                    json={"credential": "mock-google-token"},
+                )
     finally:
         app.dependency_overrides.clear()
 

@@ -19,10 +19,10 @@ export const authApi = {
       body: JSON.stringify(payload),
     }),
 
-  googleLogin: (id_token: string) =>
+  googleLogin: (credential: string) =>
     apiRequest<AuthTokenResponse>("/api/auth/google", {
       method: "POST",
-      body: JSON.stringify({ id_token }),
+      body: JSON.stringify({ credential }),
     }),
 
   me: () => apiRequest<AuthUser>("/api/auth/me"),

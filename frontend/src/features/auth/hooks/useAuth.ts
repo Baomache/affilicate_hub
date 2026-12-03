@@ -34,6 +34,19 @@ export function useAuth() {
     }
   };
 
+  const handleGoogleLogin = async (credential: string) => {
+    setSubmitting(true);
+    setError(null);
+    try {
+      await auth.loginWithGoogle(credential);
+      navigate("/");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Đăng nhập Google thất bại");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleLogout = () => {
     auth.logout();
     navigate("/login");
@@ -45,6 +58,7 @@ export function useAuth() {
     error,
     loginWithCredentials: handleLogin,
     registerAccount: handleRegister,
+    loginWithGoogleAndRedirect: handleGoogleLogin,
     logoutAndRedirect: handleLogout,
   };
 }

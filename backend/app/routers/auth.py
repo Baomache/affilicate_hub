@@ -9,7 +9,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,7 +50,18 @@ class LoginRequest(BaseModel):
 
 
 class GoogleAuthRequest(BaseModel):
-    id_token: str = Field(min_length=1)
+    credential: str | None = Field(default=None, min_length=1)
+    id_token: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_token_present(self) -> "GoogleAuthRequest":
+        if not self.credential and not self.id_token:
+            raise ValueError("Missing Google credential token")
+        return self
+
+    @property
+    def token(self) -> str:
+        return self.credential or self.id_token or ""
 
 
 class UserMeResponse(BaseModel):
@@ -122,7 +133,7 @@ def _build_token_response(user: User) -> AuthTokenResponse:
 
 
 async def _verify_google_id_token(raw_token: str) -> dict[str, Any]:
-    if not settings.GOOGLE_OAUTH_CLIENT_ID:
+    if not settings.GOOGLE_CLIENT_ID:
         raise AppError(
             "Google OAuth client ID is not configured",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -134,7 +145,7 @@ async def _verify_google_id_token(raw_token: str) -> dict[str, Any]:
             google_id_token.verify_oauth2_token,
             raw_token,
             google_requests.Request(),
-            settings.GOOGLE_OAUTH_CLIENT_ID,
+            settings.GOOGLE_CLIENT_ID,
         )
     except (ValueError, GoogleAuthError) as exc:
         raise UnauthorizedError("Invalid or expired Google ID token") from exc
@@ -204,7 +215,7 @@ async def google_login(
     db: AsyncSession = Depends(get_db),
 ) -> AuthTokenResponse:
     """Verify Google ID token and sign in or auto-provision user with 10,000 points."""
-    idinfo = await _verify_google_id_token(payload.id_token)
+    idinfo = await _verify_google_id_token(payload.token)
     normalized_email = str(idinfo["email"]).lower().strip()
 
     user = await db.scalar(select(User).where(User.email == normalized_email))

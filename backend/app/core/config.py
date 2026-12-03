@@ -51,8 +51,11 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
-    # Google OAuth 2.0
-    GOOGLE_OAUTH_CLIENT_ID: str = ""
+    # Google OAuth 2.0 (supports both GOOGLE_CLIENT_ID and GOOGLE_OAUTH_CLIENT_ID)
+    GOOGLE_CLIENT_ID: str = Field(
+        default="",
+        validation_alias=AliasChoices("GOOGLE_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_ID"),
+    )
     GOOGLE_OAUTH_CLIENT_SECRET: str = ""
     GOOGLE_OAUTH_REDIRECT_URI: str = "http://localhost:8000/api/v1/auth/google/callback"
 
@@ -98,6 +101,10 @@ class Settings(BaseSettings):
     @property
     def BACKEND_CORS_ORIGINS(self) -> list[str]:
         return self.CORS_ORIGINS
+
+    @property
+    def GOOGLE_OAUTH_CLIENT_ID(self) -> str:
+        return self.GOOGLE_CLIENT_ID
 
     @model_validator(mode="after")
     def sync_jwt_secrets_from_secret_key(self) -> "Settings":
