@@ -3,28 +3,23 @@ import html
 import json
 import logging
 import re
-import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 import httpx
-import jwt
 from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import StreamingResponse
-from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.database import get_db
-from app.core.exceptions import AppError, UnauthorizedError
-from app.core.security import decode_token
+from app.core.exceptions import AppError
 from app.models.tool_usage_log import ToolUsageLog
 from app.models.user import User
-from app.routers.auth import bearer_scheme, get_current_user
+from app.routers.auth import get_current_user
 from app.routers.tools import _ensure_public_url
 
 logger = logging.getLogger(__name__)
@@ -32,7 +27,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/video", tags=["Video Tools"])
 
 VIDEO_EXTRACT_POINTS_COST = 10
-DOWNLOAD_TOKEN_TTL_SECONDS = 3600
+ALLOWED_VIDEO_DOWNLOAD_DOMAINS = (
+    "susercontent.com",
+    "shopee.vn",
+    "shp.ee",
+    "tiktokcdn.com",
+    "tiktokcdn-us.com",
+    "tiktokcdn-eu.com",
+    "tiktokv.com",
+    "tiktok.com",
+    "tikwm.com",
+    "byteoversea.com",
+    "ibytedtos.com",
+    "muscdn.com",
+    "akamaized.net",
+)
 DESKTOP_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -232,57 +241,65 @@ def _slugify_hashtag(text: str) -> str:
     return "#" + "".join(word.capitalize() for word in words[:3])
 
 
+def _is_allowed_video_domain(hostname: str | None) -> bool:
+    """Allowlist known TikTok/Shopee CDN domains to prevent open SSRF proxying."""
+    if not hostname:
+        return False
+    host = hostname.lower().rstrip(".")
+    return any(
+        host == allowed or host.endswith(f".{allowed}")
+        for allowed in ALLOWED_VIDEO_DOWNLOAD_DOMAINS
+    )
+
+
+def _is_direct_video_stream_url(url: str) -> bool:
+    """Ensure URL points to an actual video file/stream rather than an HTML web page."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+    query = parsed.query.lower()
+
+    if path.endswith((".mp4", ".mov", ".webm", ".m3u8")):
+        return True
+    if "mime_type=video" in query:
+        return True
+    media_cdn_hosts = (
+        "susercontent.com",
+        "cvf.shopee.vn",
+        "cf.shopee.vn",
+        "tikwm.com",
+        "tiktokcdn",
+        "byteoversea",
+        "ibytedtos",
+        "muscdn",
+        "akamaized",
+    )
+    media_segments = ("/file/", "/vod/", "/mms/", "/video/media/", "/tos/", ".mp4")
+    return bool(
+        any(marker in host for marker in media_cdn_hosts)
+        and any(seg in path for seg in media_segments)
+    )
+
+
 def _sanitize_download_filename(title: str, platform: str) -> str:
     ascii_name = _slugify_hashtag(title).lstrip("#")
     base = re.sub(r"[^A-Za-z0-9_-]", "", ascii_name)[:48]
     if not base or base == "SanDealShopee":
-        base = f"affiliatehub-{platform}"
+        return f"affiliatehub_{platform}.mp4"
     return f"{base}.mp4"
 
 
 # ---------------------------------------------------------------------------
-# Proxy Token & CDN Header Helpers
+# CDN Header Helpers
 # ---------------------------------------------------------------------------
-
-
-def _create_download_proxy_token(
-    media_url: str,
-    platform: str,
-    filename: str,
-) -> str:
-    payload = {
-        "typ": "video_dl",
-        "u": media_url,
-        "p": platform,
-        "f": filename,
-        "exp": int(time.time()) + DOWNLOAD_TOKEN_TTL_SECONDS,
-    }
-    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
-
-
-def _decode_download_proxy_token(token: str) -> tuple[str, str, str]:
-    try:
-        payload = jwt.decode(
-            token,
-            settings.JWT_SECRET_KEY,
-            algorithms=[settings.JWT_ALGORITHM],
-        )
-    except jwt.PyJWTError as exc:
-        raise UnauthorizedError("Link tải proxy không hợp lệ hoặc đã hết hạn") from exc
-
-    if payload.get("typ") != "video_dl" or not isinstance(payload.get("u"), str):
-        raise UnauthorizedError("Token tải video không hợp lệ")
-    return (
-        payload["u"],
-        str(payload.get("p") or "other"),
-        str(payload.get("f") or "affiliatehub-video.mp4"),
-    )
 
 
 def _build_cdn_headers(target_url: str, platform: str) -> dict[str, str]:
     host = (urlparse(target_url).hostname or "").lower()
     headers = {
-        "User-Agent": DESKTOP_USER_AGENT,
+        "User-Agent": MOBILE_USER_AGENT,
         "Accept": "*/*",
         "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
     }
@@ -297,7 +314,6 @@ def _build_cdn_headers(target_url: str, platform: str) -> dict[str, str]:
     elif platform == "shopee_video" or any(
         marker in host for marker in ("shopee", "shp.ee", "susercontent")
     ):
-        headers["User-Agent"] = MOBILE_USER_AGENT
         headers["Referer"] = "https://sv.shopee.vn/"
         headers["Origin"] = "https://sv.shopee.vn"
     return headers
@@ -940,51 +956,49 @@ async def extract_video_no_watermark(
     async with httpx.AsyncClient(follow_redirects=True, headers=headers) as client:
         if platform == "tiktok":
             parsed = await _parse_tiktok_no_watermark(client, raw_url)
-            if parsed is not None:
-                title = parsed.title
-                thumbnail_url = parsed.thumbnail_url
-                download_url = parsed.video_url
-                resolved_url = parsed.resolved_url
-                source = parsed.source
-                is_watermark_free = not _is_watermarked_video_url(download_url)
-            else:
-                is_fallback = True
-                title = "TikTok Video (Parser Fallback)"
-                download_url = raw_url
-                source = "tiktok_fallback"
-                notice = (
-                    "Không tìm thấy luồng MP4 sạch không logo (hoặc API đang giới hạn tốc độ); "
-                    "hệ thống trả về link gốc để bạn thử lại sau ít phút."
+            if parsed is None or not _is_direct_video_stream_url(parsed.video_url):
+                raise AppError(
+                    "Không thể bóc tách link video MP4 trực tiếp từ TikTok "
+                    "(API có thể đang giới hạn tốc độ hoặc video riêng tư). "
+                    "Điểm của bạn chưa bị trừ.",
+                    status_code=422,
+                    code="VIDEO_EXTRACT_FAILED",
                 )
+            title = parsed.title
+            thumbnail_url = parsed.thumbnail_url
+            download_url = parsed.video_url
+            resolved_url = parsed.resolved_url
+            source = parsed.source
+            is_watermark_free = not _is_watermarked_video_url(download_url)
         else:
             parsed_shopee, resolved_url, sp_title, sp_thumb = (
                 await _parse_shopee_video_no_watermark(client, raw_url)
             )
+            if parsed_shopee is None or not _is_direct_video_stream_url(parsed_shopee.video_url):
+                raise AppError(
+                    "Không thể bóc tách link file MP4 trực tiếp từ Shopee Video "
+                    "(Shopee có thể đang chặn Anti-bot hoặc link không phải video). "
+                    "Điểm của bạn chưa bị trừ.",
+                    status_code=422,
+                    code="VIDEO_EXTRACT_FAILED",
+                )
             title = sp_title
             thumbnail_url = sp_thumb
-            if parsed_shopee is not None:
-                download_url = parsed_shopee.video_url
-                source = parsed_shopee.source
-                is_watermark_free = not _is_watermarked_video_url(download_url)
-                if not is_watermark_free:
-                    is_fallback = True
-                    notice = (
-                        "CDN Shopee Video chưa cho phép tải file gốc không hậu tố watermark "
-                        "(HEAD probe không trả về 200 video/mp4); trả về luồng dự phòng."
-                    )
-            else:
+            download_url = parsed_shopee.video_url
+            source = parsed_shopee.source
+            is_watermark_free = not _is_watermarked_video_url(download_url)
+            if not is_watermark_free:
                 is_fallback = True
-                download_url = resolved_url
-                source = "shopee_fallback"
                 notice = (
-                    "Shopee Video chưa trả luồng gốc không logo qua API (có thể bị Anti-bot); "
-                    "hệ thống đã bỏ qua bản og:video dính logo và giải mã URL đích sạch."
+                    "CDN Shopee Video chưa cho phép tải bản không hậu tố watermark "
+                    "(HEAD probe không trả về 200 video/mp4); hệ thống trả link MP4 dự phòng."
                 )
 
-    if is_watermark_free and download_url.startswith(("http://", "https://")):
-        safe_name = _sanitize_download_filename(title, platform)
-        proxy_token = _create_download_proxy_token(download_url, platform, safe_name)
-        proxy_download_url = f"/api/video/download?token={quote(proxy_token, safe='')}"
+    safe_name = _sanitize_download_filename(title, platform)
+    proxy_download_url = (
+        f"/api/video/download?url={quote(download_url, safe='')}"
+        f"&filename={quote(safe_name, safe='')}"
+    )
 
     logger.info(
         "video.extract platform=%s source=%s clean=%s fallback=%s resolved=%s media=%s",
@@ -1025,28 +1039,28 @@ async def extract_video_no_watermark(
 
 @router.get("/download")
 async def proxy_download_clean_video(
-    token: str | None = Query(default=None),
     url: HttpUrl | None = Query(default=None),
-    platform: Literal["tiktok", "shopee_video", "other"] = Query(default="other"),
-    filename: str | None = Query(default=None),
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    filename: str = Query(default="affiliate_video.mp4"),
 ) -> StreamingResponse:
-    """Proxy-stream clean MP4 file with Referer + User-Agent and attachment headers."""
-    if token:
-        target_url, resolved_platform, resolved_name = _decode_download_proxy_token(token)
-    elif url and credentials is not None:
-        decode_token(credentials.credentials)
-        target_url = str(url)
-        resolved_platform = platform
-        resolved_name = _sanitize_download_filename(filename or "video", platform)
-    else:
-        raise UnauthorizedError("Thiếu token tải xuống hợp lệ hoặc thông tin đăng nhập")
+    """Proxy-stream direct MP4 video with mobile User-Agent, SSRF allowlist & attachment."""
+    if url is None:
+        raise AppError(
+            "Thiếu tham số url video cần tải",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="MISSING_VIDEO_URL",
+        )
+
+    target_url = str(url)
+    resolved_platform = detect_video_platform(target_url)
+    resolved_name = filename or "affiliate_video.mp4"
 
     _ensure_public_url(target_url)
-    if _is_watermarked_video_url(target_url):
+    target_host = urlparse(target_url).hostname
+    if not _is_allowed_video_domain(target_host):
         raise AppError(
-            "Từ chối tải URL có dấu hiệu chứa watermark/logo",
+            "Domain tải video không nằm trong danh sách cho phép (SSRF protection)",
             status_code=status.HTTP_400_BAD_REQUEST,
+            code="DISALLOWED_VIDEO_DOMAIN",
         )
 
     cdn_headers = _build_cdn_headers(target_url, resolved_platform)
@@ -1062,6 +1076,10 @@ async def proxy_download_clean_video(
             status_code=status.HTTP_502_BAD_GATEWAY,
         ) from exc
 
+    final_url_obj = getattr(upstream, "url", None)
+    if final_url_obj and str(final_url_obj).startswith(("http://", "https://")):
+        _ensure_public_url(str(final_url_obj))
+
     if upstream.status_code >= 400:
         err_status = upstream.status_code
         await stream_ctx.__aexit__(None, None, None)
@@ -1072,7 +1090,6 @@ async def proxy_download_clean_video(
             status_code=status.HTTP_502_BAD_GATEWAY,
         )
 
-    content_type = upstream.headers.get("content-type", "video/mp4")
     content_length = upstream.headers.get("content-length")
 
     async def _iter_chunks() -> AsyncIterator[bytes]:
@@ -1083,12 +1100,14 @@ async def proxy_download_clean_video(
             await stream_ctx.__aexit__(None, None, None)
             await client.aclose()
 
-    ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", resolved_name)
+    cleaned_name = re.sub(r"[^A-Za-z0-9._-]", "_", resolved_name).strip("._")
+    if not cleaned_name:
+        cleaned_name = "affiliate_video.mp4"
+    elif not cleaned_name.lower().endswith(".mp4"):
+        cleaned_name = f"{cleaned_name}.mp4"
+
     response_headers = {
-        "Content-Disposition": (
-            f'attachment; filename="{ascii_name}"; '
-            f"filename*=UTF-8''{quote(resolved_name)}"
-        ),
+        "Content-Disposition": f'attachment; filename="{cleaned_name}"',
         "Cache-Control": "no-store",
     }
     if content_length:
@@ -1097,12 +1116,12 @@ async def proxy_download_clean_video(
     logger.info(
         "video.download streaming platform=%s filename=%s target=%s",
         resolved_platform,
-        ascii_name,
+        cleaned_name,
         target_url,
     )
     return StreamingResponse(
         _iter_chunks(),
-        media_type=content_type,
+        media_type="video/mp4",
         headers=response_headers,
     )
 

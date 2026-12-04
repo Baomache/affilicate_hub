@@ -44,6 +44,7 @@ export function VideoDownloaderPage() {
 
     setLoading(true);
     setError(null);
+    setResult(null);
     try {
       const data = await liveVideoApi.extractVideo(urlInput.trim());
       setResult(data);
@@ -171,14 +172,8 @@ export function VideoDownloaderPage() {
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <Button asChild size="sm">
                     <a
-                      href={
-                        result.proxy_download_url
-                          ? `${API_BASE_URL}${result.proxy_download_url}`
-                          : result.download_url
-                      }
-                      target="_blank"
-                      rel="noreferrer"
-                      download
+                      href={`${API_BASE_URL}/api/video/download?url=${encodeURIComponent(result.download_url)}&filename=affiliate_video.mp4`}
+                      download="affiliate_video.mp4"
                     >
                       <Download className="h-4 w-4" />
                       Tải Video MP4

@@ -179,7 +179,7 @@ async def test_video_extract_with_fallback_and_caption() -> None:
                 assert body["download_url"] == "https://cdn.example/no-wm.mp4"
                 assert body["is_watermark_free"] is True
                 assert body["source"] == "tikwm_hdplay"
-                assert body["proxy_download_url"].startswith("/api/video/download?token=")
+                assert body["proxy_download_url"].startswith("/api/video/download?url=")
                 assert body["points_spent"] == 10
                 assert body["remaining_points"] == 9990
 
@@ -331,7 +331,7 @@ async def test_shopee_video_follows_redirect_calls_api_and_blocks_og_video() -> 
         assert body["is_fallback"] is False
         assert body["source"] == "shopee_api_origin_video_url"
 
-        # Case 2: API returns nothing clean, HTML ONLY contains og:video -> never use og:video!
+        # Case 2: No API stream & HTML only has og:video -> raise 422, do not spend points
         empty_api = MagicMock()
         empty_api.status_code = 403
         mock_http_fallback = AsyncMock()
@@ -341,18 +341,16 @@ async def test_shopee_video_follows_redirect_calls_api_and_blocks_og_video() -> 
         mock_http_fallback.__aenter__ = AsyncMock(return_value=mock_http_fallback)
         mock_http_fallback.__aexit__ = AsyncMock(return_value=False)
 
+        points_before = user.points_balance
         with patch("app.routers.video.httpx.AsyncClient", return_value=mock_http_fallback):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
                 fb = await ac.post(
                     "/api/video/extract",
                     json={"url": "https://vn.shp.ee/test123"},
                 )
-        assert fb.status_code == 200
-        fb_body = fb.json()
-        assert fb_body["is_watermark_free"] is False
-        assert fb_body["is_fallback"] is True
-        assert "bad_og_wm" not in fb_body["download_url"]
-        assert fb_body["proxy_download_url"] is None
+        assert fb.status_code == 422
+        assert fb.json()["error"]["code"] == "VIDEO_EXTRACT_FAILED"
+        assert user.points_balance == points_before
     finally:
         app.dependency_overrides.clear()
 
@@ -429,20 +427,37 @@ async def test_video_download_proxy_streams_with_cdn_headers() -> None:
                     json={"url": "https://vn.shp.ee/abc"},
                 )
                 assert ext.status_code == 200
-                proxy_url = ext.json()["proxy_download_url"]
-                assert proxy_url
+                dl_url = ext.json()["download_url"]
+                assert dl_url == "https://cvf.shopee.vn/file/clean_proxy.mp4"
 
                 with patch("app.routers.video.httpx.AsyncClient", return_value=fake_client):
-                    dl = await ac.get(proxy_url)
+                    dl = await ac.get("/api/video/download", params={"url": dl_url})
                     assert dl.status_code == 200
                     assert dl.content == b"MP4BYTES"
-                    assert dl.headers["content-disposition"].startswith("attachment; filename=")
+                    assert dl.headers["content-type"].startswith("video/mp4")
+                    assert (
+                        dl.headers["content-disposition"]
+                        == 'attachment; filename="affiliate_video.mp4"'
+                    )
                     assert captured_stream_headers.get("Referer") == "https://sv.shopee.vn/"
-                    assert "Mozilla/5.0" in captured_stream_headers.get("User-Agent", "")
+                    assert "iPhone" in captured_stream_headers.get("User-Agent", "")
 
-                # Reject missing token + missing auth
-                unauth = await ac.get("/api/video/download")
-                assert unauth.status_code == 401
+                # Reject disallowed domains (SSRF prevention) and missing url
+                blocked_domain = await ac.get(
+                    "/api/video/download",
+                    params={"url": "https://evil-attacker.com/steal.mp4"},
+                )
+                assert blocked_domain.status_code == 400
+                assert blocked_domain.json()["error"]["code"] == "DISALLOWED_VIDEO_DOMAIN"
+
+                blocked_internal = await ac.get(
+                    "/api/video/download",
+                    params={"url": "http://127.0.0.1:8000/internal.mp4"},
+                )
+                assert blocked_internal.status_code == 400
+
+                missing = await ac.get("/api/video/download")
+                assert missing.status_code == 400
     finally:
         app.dependency_overrides.clear()
 
@@ -578,6 +593,6 @@ async def test_shopee_next_data_strips_160000_and_wm_with_head_probe(
         assert body2["is_watermark_free"] is False
         assert body2["is_fallback"] is True
         assert body2["download_url"] == "https://cvf.shopee.vn/file/vid_wm.mp4"
-        assert body2["proxy_download_url"] is None
+        assert body2["proxy_download_url"].startswith("/api/video/download?url=")
     finally:
         app.dependency_overrides.clear()
