@@ -37,13 +37,13 @@ PAYMENT_PACKAGES: dict[str, PackagePlan] = {
     "VIP_1M": PackagePlan(
         code="VIP_1M",
         name="Gói VIP 1 Tháng",
-        amount_vnd=99_000,
+        amount_vnd=29_000,
         vip_days=30,
     ),
     "VIP_1Y": PackagePlan(
         code="VIP_1Y",
         name="Gói VIP 1 Năm",
-        amount_vnd=990_000,
+        amount_vnd=329_000,
         vip_days=365,
     ),
     "POINTS_50K": PackagePlan(

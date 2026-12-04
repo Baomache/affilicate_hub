@@ -17,7 +17,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/features/auth/hooks/useAuth";
 import { type VideoExtractResponse, liveVideoApi } from "@/features/tools/liveVideoApi";
-import { ApiError } from "@/lib/api-client";
+import { API_BASE_URL, ApiError } from "@/lib/api-client";
 
 const PLATFORM_LABELS: Record<VideoExtractResponse["platform"], string> = {
   tiktok: "TikTok Không Logo",
@@ -119,6 +119,15 @@ export function VideoDownloaderPage() {
                 Kết quả trích xuất video
               </CardTitle>
               <div className="flex flex-wrap items-center gap-1.5">
+                <Badge
+                  className={
+                    result.is_watermark_free
+                      ? "bg-emerald-600 text-white"
+                      : "bg-amber-500 text-white"
+                  }
+                >
+                  {result.is_watermark_free ? "Không Logo (Sạch)" : "Fallback / Link gốc"}
+                </Badge>
                 <Badge variant="outline" className="border-orange-300 bg-orange-50 text-orange-800">
                   {PLATFORM_LABELS[result.platform]}
                 </Badge>
@@ -160,7 +169,11 @@ export function VideoDownloaderPage() {
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <Button asChild size="sm">
                     <a
-                      href={result.download_url}
+                      href={
+                        result.proxy_download_url
+                          ? `${API_BASE_URL}${result.proxy_download_url}`
+                          : result.download_url
+                      }
                       target="_blank"
                       rel="noreferrer"
                       download

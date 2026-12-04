@@ -11,6 +11,11 @@ from app.main import app
 from app.models.live import LiveCartItem, LiveSession
 from app.models.user import User
 from app.routers.auth import get_current_user, require_vip
+from app.routers.video import (
+    ParsedVideo,
+    _parse_tiktok_no_watermark,
+    _select_clean_ytdlp_format,
+)
 
 
 def _make_user(*, points: int = 10_000, is_vip: bool = False) -> User:
@@ -152,9 +157,16 @@ async def test_video_extract_with_fallback_and_caption() -> None:
     app.dependency_overrides[get_current_user] = lambda: user
 
     try:
+        parsed_tiktok = ParsedVideo(
+            title="Video Review Hot",
+            thumbnail_url="https://cdn.example/cover.jpg",
+            video_url="https://cdn.example/no-wm.mp4",
+            source="tikwm_hdplay",
+            resolved_url="https://www.tiktok.com/@creator/video/7123456789",
+        )
         with patch(
             "app.routers.video._parse_tiktok_no_watermark",
-            AsyncMock(return_value=("Video Review Hot", "https://cdn.example/cover.jpg", "https://cdn.example/no-wm.mp4")),
+            AsyncMock(return_value=parsed_tiktok),
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
                 ext = await ac.post(
@@ -165,6 +177,9 @@ async def test_video_extract_with_fallback_and_caption() -> None:
                 body = ext.json()
                 assert body["platform"] == "tiktok"
                 assert body["download_url"] == "https://cdn.example/no-wm.mp4"
+                assert body["is_watermark_free"] is True
+                assert body["source"] == "tikwm_hdplay"
+                assert body["proxy_download_url"].startswith("/api/video/download?token=")
                 assert body["points_spent"] == 10
                 assert body["remaining_points"] == 9990
 
@@ -180,5 +195,238 @@ async def test_video_extract_with_fallback_and_caption() -> None:
                 cap_data = cap.json()
                 assert len(cap_data["titles"]) == 3
                 assert "#ShopeeVideo" in cap_data["hashtags"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_tiktok_prefers_hdplay_and_never_uses_wmplay() -> None:
+    mock_client = AsyncMock()
+    tikwm_ok = MagicMock()
+    tikwm_ok.status_code = 200
+    tikwm_ok.json.return_value = {
+        "code": 0,
+        "data": {
+            "title": "Clip Khong Logo",
+            "cover": "https://cdn.example/cover.jpg",
+            "wmplay": "https://cdn.example/wmplay.mp4",
+            "play": "https://cdn.example/sd_play.mp4",
+            "hdplay": "/video/media/hdplay/999.mp4",
+        },
+    }
+    mock_client.get = AsyncMock(return_value=tikwm_ok)
+
+    result = await _parse_tiktok_no_watermark(
+        mock_client, "https://www.tiktok.com/@user/video/999"
+    )
+    assert result is not None
+    assert result.video_url == "https://www.tikwm.com/video/media/hdplay/999.mp4"
+    assert result.source == "tikwm_hdplay"
+
+    # When only wmplay & downloadAddr exist, both must be rejected
+    tikwm_wm_only = MagicMock()
+    tikwm_wm_only.status_code = 200
+    tikwm_wm_only.json.return_value = {
+        "code": 0,
+        "data": {
+            "title": "Only Watermarked",
+            "wmplay": "https://cdn.example/wmplay.mp4",
+        },
+    }
+    web_html_only_download_addr = MagicMock()
+    web_html_only_download_addr.status_code = 200
+    web_html_only_download_addr.url = "https://www.tiktok.com/@user/video/999"
+    web_html_only_download_addr.text = (
+        '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">'
+        '{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"itemInfo":{"itemStruct":'
+        '{"video":{"downloadAddr":"https://cdn.example/watermarked_dl.mp4"}}}}}}'
+        "</script>"
+    )
+    mock_client.get = AsyncMock(side_effect=[tikwm_wm_only, web_html_only_download_addr])
+
+    with patch("app.routers.video._parse_tiktok_via_ytdlp", AsyncMock(return_value=None)):
+        rejected = await _parse_tiktok_no_watermark(
+            mock_client, "https://www.tiktok.com/@user/video/999"
+        )
+    assert rejected is None
+
+
+def test_ytdlp_selector_excludes_watermarked_formats() -> None:
+    info = {
+        "formats": [
+            {
+                "format_id": "download_addr-1080",
+                "format_note": "watermarked",
+                "url": "https://cdn.example/wm_1080.mp4",
+                "height": 1080,
+                "vcodec": "h264",
+                "acodec": "aac",
+                "tbr": 3000,
+            },
+            {
+                "format_id": "play_addr-720",
+                "format_note": "Direct video",
+                "url": "https://cdn.example/clean_720.mp4",
+                "height": 720,
+                "vcodec": "h264",
+                "acodec": "aac",
+                "tbr": 1500,
+            },
+        ]
+    }
+    assert _select_clean_ytdlp_format(info) == "https://cdn.example/clean_720.mp4"
+
+
+@pytest.mark.asyncio
+async def test_shopee_video_follows_redirect_calls_api_and_blocks_og_video() -> None:
+    user = _make_user(points=500, is_vip=True)
+    mock_db = AsyncMock()
+    mock_db.scalar = AsyncMock(return_value=user)
+    mock_db.add = MagicMock()
+    mock_db.flush = AsyncMock()
+
+    async def override_db() -> AsyncGenerator[AsyncMock, None]:
+        yield mock_db
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = lambda: user
+
+    short_page = MagicMock()
+    short_page.status_code = 200
+    short_page.url = "https://sv.shopee.vn/share-video?post_id=88776655"
+    short_page.text = (
+        '<html><head>'
+        '<meta property="og:title" content="Deal Shopee Cực Hot">'
+        '<meta property="og:image" content="https://cvf.shopee.vn/img/cover.jpg">'
+        '<meta property="og:video" content="https://cvf.shopee.vn/file/bad_og_wm.mp4">'
+        "</head><body></body></html>"
+    )
+    api_detail = MagicMock()
+    api_detail.status_code = 200
+    api_detail.json.return_value = {
+        "data": {
+            "wm_video_url": "https://cvf.shopee.vn/file/bad_wm.mp4",
+            "origin_video_url": "https://cvf.shopee.vn/file/clean_origin.mp4",
+        }
+    }
+
+    try:
+        mock_http = AsyncMock()
+        mock_http.get = AsyncMock(side_effect=[short_page, api_detail])
+        mock_http.__aenter__ = AsyncMock(return_value=mock_http)
+        mock_http.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("app.routers.video.httpx.AsyncClient", return_value=mock_http):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+                res = await ac.post(
+                    "/api/video/extract",
+                    json={"url": "https://vn.shp.ee/test123"},
+                )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["platform"] == "shopee_video"
+        assert body["resolved_url"] == "https://sv.shopee.vn/share-video?post_id=88776655"
+        assert body["download_url"] == "https://cvf.shopee.vn/file/clean_origin.mp4"
+        assert body["is_watermark_free"] is True
+        assert body["is_fallback"] is False
+        assert body["source"] == "shopee_api_origin_video_url"
+
+        # Case 2: API returns nothing clean, HTML ONLY contains og:video -> never use og:video!
+        empty_api = MagicMock()
+        empty_api.status_code = 403
+        mock_http_fallback = AsyncMock()
+        mock_http_fallback.get = AsyncMock(
+            side_effect=[short_page, empty_api, empty_api, empty_api, empty_api]
+        )
+        mock_http_fallback.__aenter__ = AsyncMock(return_value=mock_http_fallback)
+        mock_http_fallback.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("app.routers.video.httpx.AsyncClient", return_value=mock_http_fallback):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+                fb = await ac.post(
+                    "/api/video/extract",
+                    json={"url": "https://vn.shp.ee/test123"},
+                )
+        assert fb.status_code == 200
+        fb_body = fb.json()
+        assert fb_body["is_watermark_free"] is False
+        assert fb_body["is_fallback"] is True
+        assert "bad_og_wm" not in fb_body["download_url"]
+        assert fb_body["proxy_download_url"] is None
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_video_download_proxy_streams_with_cdn_headers() -> None:
+    user = _make_user(points=500, is_vip=True)
+    mock_db = AsyncMock()
+    mock_db.scalar = AsyncMock(return_value=user)
+    mock_db.add = MagicMock()
+    mock_db.flush = AsyncMock()
+
+    async def override_db() -> AsyncGenerator[AsyncMock, None]:
+        yield mock_db
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = lambda: user
+
+    captured_stream_headers: dict[str, str] = {}
+
+    class _FakeStreamResp:
+        status_code = 200
+        headers = {"content-type": "video/mp4", "content-length": "8"}
+
+        async def aiter_bytes(self, chunk_size: int = 65536):  # noqa: ARG002
+            yield b"MP4BYTES"
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeStreamCtx:
+        async def __aenter__(self) -> _FakeStreamResp:
+            return _FakeStreamResp()
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    fake_client = MagicMock()
+
+    def _fake_stream(method: str, url: str, headers: dict[str, str] | None = None, **kwargs: object):  # noqa: ARG001
+        captured_stream_headers.update(headers or {})
+        return _FakeStreamCtx()
+
+    fake_client.stream = _fake_stream
+    fake_client.aclose = AsyncMock()
+
+    try:
+        parsed_shopee = ParsedVideo(
+            title="Shopee Review",
+            thumbnail_url=None,
+            video_url="https://cvf.shopee.vn/file/clean_proxy.mp4",
+            source="shopee_api_origin_video_url",
+            resolved_url="https://sv.shopee.vn/share-video?post_id=1",
+        )
+        with patch("app.routers.video._parse_shopee_video_no_watermark", AsyncMock(return_value=parsed_shopee)):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+                ext = await ac.post(
+                    "/api/video/extract",
+                    json={"url": "https://vn.shp.ee/abc"},
+                )
+                assert ext.status_code == 200
+                proxy_url = ext.json()["proxy_download_url"]
+                assert proxy_url
+
+                with patch("app.routers.video.httpx.AsyncClient", return_value=fake_client):
+                    dl = await ac.get(proxy_url)
+                    assert dl.status_code == 200
+                    assert dl.content == b"MP4BYTES"
+                    assert dl.headers["content-disposition"].startswith("attachment; filename=")
+                    assert captured_stream_headers.get("Referer") == "https://sv.shopee.vn/"
+                    assert "Mozilla/5.0" in captured_stream_headers.get("User-Agent", "")
+
+                # Reject missing token + missing auth
+                unauth = await ac.get("/api/video/download")
+                assert unauth.status_code == 401
     finally:
         app.dependency_overrides.clear()

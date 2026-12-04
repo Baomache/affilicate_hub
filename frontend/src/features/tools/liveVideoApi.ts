@@ -81,11 +81,14 @@ export interface VideoExtractResponse {
   title: string;
   thumbnail_url: string | null;
   download_url: string;
+  proxy_download_url: string | null;
   original_url: string;
   resolved_url: string;
   points_spent: number;
   remaining_points: number;
   is_fallback: boolean;
+  is_watermark_free: boolean;
+  source: string | null;
   notice: string | null;
 }
 

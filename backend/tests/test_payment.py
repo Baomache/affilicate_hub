@@ -59,10 +59,10 @@ async def test_create_order_generates_vietqr_url() -> None:
     assert resp.status_code == 201
     data = resp.json()
     assert data["payment_code"].startswith("AFF")
-    assert data["amount_vnd"] == 99_000
+    assert data["amount_vnd"] == 29_000
     assert data["status"] == "PENDING"
     assert "https://img.vietqr.io/image/970422-0123456789-compact2.png?" in data["qr_url"]
-    assert "amount=99000" in data["qr_url"]
+    assert "amount=29000" in data["qr_url"]
     assert f"addInfo={data['payment_code']}" in data["qr_url"]
 
 
@@ -73,7 +73,7 @@ async def test_webhook_credits_vip_once_and_prevents_duplicates() -> None:
         id=uuid.uuid4(),
         user_id=user.id,
         payment_code="AFF83921",
-        amount_vnd=99_000,
+        amount_vnd=29_000,
         package_type="VIP_1M",
         status=TransactionStatus.PENDING,
         created_at=datetime.now(UTC),
@@ -96,7 +96,7 @@ async def test_webhook_credits_vip_once_and_prevents_duplicates() -> None:
                         "id": 1,
                         "content": "MBVCB.123456.AFF83921.CT",
                         "transferType": "in",
-                        "transferAmount": 99000,
+                        "transferAmount": 29000,
                     },
                 )
                 second = await ac.post(
@@ -106,13 +106,13 @@ async def test_webhook_credits_vip_once_and_prevents_duplicates() -> None:
                         "id": 1,
                         "content": "MBVCB.123456.AFF83921.CT",
                         "transferType": "in",
-                        "transferAmount": 99000,
+                        "transferAmount": 29000,
                     },
                 )
                 bad_auth = await ac.post(
                     "/api/payment/webhook",
                     headers={"Authorization": "Apikey wrong-secret"},
-                    json={"content": "AFF83921", "transferAmount": 99000},
+                    json={"content": "AFF83921", "transferAmount": 29000},
                 )
     finally:
         app.dependency_overrides.clear()
