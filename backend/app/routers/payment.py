@@ -49,7 +49,7 @@ PAYMENT_PACKAGES: dict[str, PackagePlan] = {
     "POINTS_50K": PackagePlan(
         code="POINTS_50K",
         name="Gói 50.000 Điểm",
-        amount_vnd=50_000,
+        amount_vnd=15_000,
         points=50_000,
     ),
 }

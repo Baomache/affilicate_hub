@@ -392,7 +392,12 @@ async def test_video_download_proxy_streams_with_cdn_headers() -> None:
 
     fake_client = MagicMock()
 
-    def _fake_stream(method: str, url: str, headers: dict[str, str] | None = None, **kwargs: object):  # noqa: ARG001
+    def _fake_stream(
+        method: str,  # noqa: ARG001
+        url: str,  # noqa: ARG001
+        headers: dict[str, str] | None = None,
+        **kwargs: object,  # noqa: ARG001
+    ) -> _FakeStreamCtx:
         captured_stream_headers.update(headers or {})
         return _FakeStreamCtx()
 
@@ -407,7 +412,17 @@ async def test_video_download_proxy_streams_with_cdn_headers() -> None:
             source="shopee_api_origin_video_url",
             resolved_url="https://sv.shopee.vn/share-video?post_id=1",
         )
-        with patch("app.routers.video._parse_shopee_video_no_watermark", AsyncMock(return_value=parsed_shopee)):
+        with patch(
+            "app.routers.video._parse_shopee_video_no_watermark",
+            AsyncMock(
+                return_value=(
+                    parsed_shopee,
+                    "https://sv.shopee.vn/share-video?post_id=1",
+                    "Shopee Review",
+                    None,
+                )
+            ),
+        ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
                 ext = await ac.post(
                     "/api/video/extract",

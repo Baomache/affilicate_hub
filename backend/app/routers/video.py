@@ -13,7 +13,7 @@ import httpx
 import jwt
 from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import StreamingResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,17 +24,16 @@ from app.core.exceptions import AppError, UnauthorizedError
 from app.core.security import decode_token
 from app.models.tool_usage_log import ToolUsageLog
 from app.models.user import User
-from app.routers.auth import get_current_user
+from app.routers.auth import bearer_scheme, get_current_user
 from app.routers.tools import _ensure_public_url
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/video", tags=["Video Tools"])
-optional_bearer = HTTPBearer(auto_error=False)
 
 VIDEO_EXTRACT_POINTS_COST = 10
-PROXY_TOKEN_TTL_SECONDS = 3600
-BROWSER_USER_AGENT = (
+DOWNLOAD_TOKEN_TTL_SECONDS = 3600
+DESKTOP_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
@@ -47,65 +46,72 @@ OG_IMAGE_RE = re.compile(
     r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
     re.IGNORECASE,
 )
-META_VIDEO_TAG_RE = re.compile(
-    r'<meta[^>]+(?:property|name)=["\'](?:og:video(?::[^"\']*)?|twitter:player(?::[^"\']*)?)["\'][^>]*>',
-    re.IGNORECASE,
-)
-META_REFRESH_URL_RE = re.compile(
+META_REFRESH_RE = re.compile(
     r'<meta[^>]+http-equiv=["\']refresh["\'][^>]+content=["\'][^"\']*url=([^"\'>;\s]+)',
     re.IGNORECASE,
 )
-JS_REDIRECT_URL_RE = re.compile(
-    r'(?:window\.location(?:\.href)?|location\.replace)\s*(?:=|\()\s*["\'](https?://[^"\']+)["\']',
-    re.IGNORECASE,
-)
-SHOPEE_PATH_ID_RE = re.compile(r"/(?:video|share-video|feed|post)/([A-Za-z0-9_-]{6,})")
-SHOPEE_JSON_ID_RE = re.compile(
-    r'"(video_?id|post_?id|feed_?id|media_?id)"\s*:\s*"?([A-Za-z0-9_-]{6,})"?',
+META_OG_VIDEO_STRIP_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:video[^"\']*|twitter:player[^"\']*)["\'][^>]*>',
     re.IGNORECASE,
 )
 SCRIPT_JSON_RE = re.compile(
-    r'<script[^>]*>(.*?)</script>',
+    r'<script[^>]+id=["\'](?:__NEXT_DATA__|__UNIVERSAL_DATA_FOR_REHYDRATION__|SIGI_STATE)["\']'
+    r"[^>]*>(.*?)</script>",
     re.IGNORECASE | re.DOTALL,
 )
-TIKTOK_REHYDRATION_RE = re.compile(
-    r'<script[^>]+id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
+STATE_ASSIGN_RE = re.compile(
+    r"(?:window\.__INITIAL_STATE__|window\.__PRELOADED_STATE__|__NEXT_DATA__)\s*=\s*(\{.*?\})\s*;",
     re.IGNORECASE | re.DOTALL,
 )
-CLEAN_CDN_URL_RE = re.compile(
-    r'https://[^\s"\'<>\\]*(?:cvf\.shopee\.vn|sv\.shopee\.vn|cf\.shopee\.vn|mms|vod\.shopee)[^\s"\'<>\\]*',
+SHOPEE_PATH_ID_RE = re.compile(
+    r"/(?:video|share-video|feed|item)/([A-Za-z0-9_-]{6,})(?:[/?#]|$)",
     re.IGNORECASE,
 )
-SCRUB_CLEAN_HINT_RE = re.compile(
+SHOPEE_JSON_ID_RE = re.compile(
+    r'"(?P<key>video_?id|post_?id|feed_?id|media_?id)"\s*:\s*"?(?P<val>[A-Za-z0-9_-]{6,})"?',
+    re.IGNORECASE,
+)
+SHOPEE_JSON_VIDEO_FIELD_RE = re.compile(
+    r'"(?P<key>origin_?video_?url|original_video_url|video_?url|play_?url|playback_url)"'
+    r'\s*:\s*"(?P<url>https?:\\?/\\?/[^"]+)"',
+    re.IGNORECASE,
+)
+CLEAN_SHOPEE_CDN_URL_RE = re.compile(
+    r"https://(?:[^\s\"'<>\\]*(?:cvf\.shopee\.vn|sv\.shopee\.vn|cf\.shopee\.vn|"
+    r"mms|vod\.shopee)[^\s\"'<>\\]*)",
+    re.IGNORECASE,
+)
+WATERMARK_URL_RE = re.compile(
+    r"(?:wmplay|download_?addr|(?<![a-z])(?:_wm|-wm)(?=[./?&#_-]|$)|/wm/|"
+    r"watermarked|(?:^|[?&])(?:wm|watermark|logo|is_wm)=1(?:&|$))",
+    re.IGNORECASE,
+)
+NO_WATERMARK_PHRASE_RE = re.compile(
     r"(?:no[-_]?wm|no[-_]?watermark|watermark[-_]?free)",
     re.IGNORECASE,
 )
-WATERMARK_INDICATOR_RE = re.compile(
-    r"(?:wmplay|download_?addr|(?<![a-z])(?:_wm|-wm)(?=[./?&#_-]|$)|/wm/|watermarked|"
-    r"(?:^|[?&])(?:wm|watermark|logo|is_wm)=1(?:&|$))",
-    re.IGNORECASE,
-)
 
-SHOPEE_BLACKLIST_JSON_KEYS = frozenset(
+SHOPEE_BLACKLIST_KEYS = frozenset(
     {
-        "og:video",
         "og_video",
+        "og:video",
         "wm_video_url",
-        "wm_url",
-        "watermark_url",
         "watermark_video_url",
+        "watermark_url",
         "watermarked_url",
         "share_video_url",
         "download_url_wm",
+        "wm_url",
+        "twitter:player:stream",
     }
 )
-SHOPEE_PRIORITY_KEYS_TIER1 = (
+SHOPEE_TIER1_KEYS = (
     "origin_video_url",
     "originVideoUrl",
     "original_video_url",
     "raw_video_url",
 )
-SHOPEE_PRIORITY_KEYS_TIER2 = (
+SHOPEE_TIER2_KEYS = (
     "video_url",
     "videoUrl",
     "play_url",
@@ -118,22 +124,17 @@ SHOPEE_PRIORITY_KEYS_TIER2 = (
 
 
 # ---------------------------------------------------------------------------
-# Internal Structures
+# Internal Data & Schemas
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class ParsedVideoMedia:
+@dataclass(frozen=True)
+class ParsedVideo:
     title: str
     thumbnail_url: str | None
     video_url: str
     source: str
     resolved_url: str
-
-
-# ---------------------------------------------------------------------------
-# Schemas
-# ---------------------------------------------------------------------------
 
 
 class VideoExtractRequest(BaseModel):
@@ -171,7 +172,7 @@ class VideoCaptionResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# URL & Watermark Validation Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -185,15 +186,21 @@ def detect_video_platform(url: str) -> Literal["tiktok", "shopee_video", "other"
 
 
 def _is_watermarked_video_url(url: str) -> bool:
-    """Return True if the URL path/query carries watermark/logo indicators."""
+    """Return True if URL shows known watermarked stream markers or suffixes."""
     parsed = urlparse(url)
     target = f"{parsed.path}?{parsed.query}".lower()
-    scrubbed = SCRUB_CLEAN_HINT_RE.sub("", target)
-    return bool(WATERMARK_INDICATOR_RE.search(scrubbed))
+    scrubbed = NO_WATERMARK_PHRASE_RE.sub("", target)
+    return bool(WATERMARK_URL_RE.search(scrubbed))
 
 
 def _normalize_external_url(raw: str, base: str | None = None) -> str | None:
-    cleaned = html.unescape(raw).replace("\\u002F", "/").replace("\\/", "/").strip()
+    cleaned = (
+        html.unescape(raw)
+        .replace("\\u002F", "/")
+        .replace("\\u0026", "&")
+        .replace("\\/", "/")
+        .strip()
+    )
     if not cleaned:
         return None
     if cleaned.startswith("//"):
@@ -203,78 +210,6 @@ def _normalize_external_url(raw: str, base: str | None = None) -> str | None:
     if not cleaned.startswith(("http://", "https://")):
         return None
     return cleaned
-
-
-def _sanitize_download_filename(title: str | None, platform: str) -> str:
-    base = re.sub(r"[^a-zA-Z0-9_-]+", "_", (title or "").strip()).strip("_")
-    if len(base) < 3:
-        base = f"affiliatehub_{platform}"
-    base = base[:48]
-    if not base.lower().endswith(".mp4"):
-        base = f"{base}.mp4"
-    return base
-
-
-def _build_cdn_headers(
-    target_url: str,
-    platform: Literal["tiktok", "shopee_video", "other"],
-) -> dict[str, str]:
-    host = (urlparse(target_url).hostname or "").lower()
-    headers = {
-        "User-Agent": BROWSER_USER_AGENT,
-        "Accept": "*/*",
-        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-    }
-    if "tikwm.com" in host:
-        headers["Referer"] = "https://www.tikwm.com/"
-        headers["Origin"] = "https://www.tikwm.com"
-    elif platform == "tiktok" or any(
-        key in host for key in ("tiktok", "byteoversea", "ibytedtos", "muscdn")
-    ):
-        headers["Referer"] = "https://www.tiktok.com/"
-        headers["Origin"] = "https://www.tiktok.com"
-    elif platform == "shopee_video" or any(
-        key in host for key in ("shopee", "shp.ee", "mms")
-    ):
-        headers["Referer"] = "https://sv.shopee.vn/"
-        headers["Origin"] = "https://sv.shopee.vn"
-    return headers
-
-
-def create_download_proxy_token(
-    target_url: str,
-    platform: Literal["tiktok", "shopee_video", "other"],
-    filename: str,
-) -> str:
-    payload = {
-        "u": target_url,
-        "p": platform,
-        "f": filename,
-        "exp": int(time.time()) + PROXY_TOKEN_TTL_SECONDS,
-        "typ": "video_dl",
-    }
-    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
-
-
-def _decode_download_proxy_token(token: str) -> tuple[str, Literal["tiktok", "shopee_video", "other"], str]:
-    try:
-        payload = jwt.decode(
-            token,
-            settings.JWT_SECRET_KEY,
-            algorithms=[settings.JWT_ALGORITHM],
-        )
-    except jwt.PyJWTError as exc:
-        raise UnauthorizedError("Token tải video không hợp lệ hoặc đã hết hạn") from exc
-
-    if payload.get("typ") != "video_dl" or not payload.get("u"):
-        raise UnauthorizedError("Token tải video không hợp lệ")
-
-    raw_platform = str(payload.get("p") or "other")
-    platform: Literal["tiktok", "shopee_video", "other"] = (
-        raw_platform if raw_platform in ("tiktok", "shopee_video", "other") else "other"
-    )
-    filename = _sanitize_download_filename(str(payload.get("f") or ""), platform)
-    return str(payload["u"]), platform, filename
 
 
 def _slugify_hashtag(text: str) -> str:
@@ -290,363 +225,460 @@ def _slugify_hashtag(text: str) -> str:
     return "#" + "".join(word.capitalize() for word in words[:3])
 
 
+def _sanitize_download_filename(title: str, platform: str) -> str:
+    ascii_name = _slugify_hashtag(title).lstrip("#")
+    base = re.sub(r"[^A-Za-z0-9_-]", "", ascii_name)[:48]
+    if not base or base == "SanDealShopee":
+        base = f"affiliatehub-{platform}"
+    return f"{base}.mp4"
+
+
 # ---------------------------------------------------------------------------
-# TikTok No-Watermark Parsers
+# Proxy Token & CDN Header Helpers
+# ---------------------------------------------------------------------------
+
+
+def _create_download_proxy_token(
+    media_url: str,
+    platform: str,
+    filename: str,
+) -> str:
+    payload = {
+        "typ": "video_dl",
+        "u": media_url,
+        "p": platform,
+        "f": filename,
+        "exp": int(time.time()) + DOWNLOAD_TOKEN_TTL_SECONDS,
+    }
+    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+
+def _decode_download_proxy_token(token: str) -> tuple[str, str, str]:
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM],
+        )
+    except jwt.PyJWTError as exc:
+        raise UnauthorizedError("Link tải proxy không hợp lệ hoặc đã hết hạn") from exc
+
+    if payload.get("typ") != "video_dl" or not isinstance(payload.get("u"), str):
+        raise UnauthorizedError("Token tải video không hợp lệ")
+    return (
+        payload["u"],
+        str(payload.get("p") or "other"),
+        str(payload.get("f") or "affiliatehub-video.mp4"),
+    )
+
+
+def _build_cdn_headers(target_url: str, platform: str) -> dict[str, str]:
+    host = (urlparse(target_url).hostname or "").lower()
+    headers = {
+        "User-Agent": DESKTOP_USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+    }
+    if "tikwm.com" in host:
+        headers["Referer"] = "https://www.tikwm.com/"
+        headers["Origin"] = "https://www.tikwm.com"
+    elif platform == "tiktok" or any(
+        marker in host for marker in ("tiktok", "byteoversea", "muscdn", "ibytedtos")
+    ):
+        headers["Referer"] = "https://www.tiktok.com/"
+        headers["Origin"] = "https://www.tiktok.com"
+    elif platform == "shopee_video" or "shopee" in host or "shp.ee" in host:
+        headers["Referer"] = "https://sv.shopee.vn/"
+        headers["Origin"] = "https://sv.shopee.vn"
+    return headers
+
+
+# ---------------------------------------------------------------------------
+# TikTok No-Watermark Extractors
 # ---------------------------------------------------------------------------
 
 
 def _select_clean_ytdlp_format(info: dict[str, Any]) -> str | None:
-    """Pick clean non-watermarked play_addr format from yt-dlp info dict."""
+    """Pick clean format from yt-dlp metadata, rejecting watermarked & download_addr."""
     formats = info.get("formats") or []
     ranked: list[tuple[tuple[int, int, int, float], str]] = []
 
     for fmt in formats:
         if not isinstance(fmt, dict):
             continue
-        url = _normalize_external_url(str(fmt.get("url") or ""))
-        if not url or _is_watermarked_video_url(url):
+        raw_url = fmt.get("url")
+        if not isinstance(raw_url, str) or not raw_url.startswith(("http://", "https://")):
             continue
 
         note = str(fmt.get("format_note") or "").lower()
         fmt_id = str(fmt.get("format_id") or "").lower()
-        fmt_desc = str(fmt.get("format") or "").lower()
-        combined_meta = f"{note} {fmt_id} {fmt_desc}"
+        fmt_label = str(fmt.get("format") or "").lower()
+        meta_blob = f"{note} {fmt_id} {fmt_label}"
 
         if any(
-            bad in combined_meta
-            for bad in ("watermark", "watermarked", "download_addr", "downloadaddr")
+            bad in meta_blob
+            for bad in ("watermarked", "watermark", "download_addr", "downloadaddr")
         ):
+            continue
+        if _is_watermarked_video_url(raw_url):
             continue
         if fmt.get("vcodec") == "none":
             continue
 
-        is_play_addr = int("play_addr" in combined_meta or "play" in fmt_id)
-        has_audio = int(fmt.get("acodec") not in (None, "none"))
+        is_play_addr = 1 if ("play_addr" in meta_blob or fmt_id.startswith("play")) else 0
+        has_audio = 1 if fmt.get("acodec") not in (None, "none") else 0
         height = int(fmt.get("height") or 0)
         tbr = float(fmt.get("tbr") or 0.0)
-        ranked.append(((is_play_addr, has_audio, height, tbr), url))
+        ranked.append(((is_play_addr, has_audio, height, tbr), raw_url))
 
     if ranked:
-        ranked.sort(key=lambda item: item[0], reverse=True)
+        ranked.sort(key=lambda entry: entry[0], reverse=True)
         return ranked[0][1]
 
-    top_url = _normalize_external_url(str(info.get("url") or ""))
-    if top_url and not _is_watermarked_video_url(top_url):
+    top_url = info.get("url")
+    if (
+        isinstance(top_url, str)
+        and top_url.startswith(("http://", "https://"))
+        and not _is_watermarked_video_url(top_url)
+    ):
         return top_url
     return None
 
 
-async def _parse_tiktok_via_ytdlp(target_url: str) -> ParsedVideoMedia | None:
+async def _parse_tiktok_via_ytdlp(target_url: str) -> ParsedVideo | None:
     try:
-        import yt_dlp  # type: ignore[import-not-found]
+        import yt_dlp  # type: ignore[import-untyped]
     except ImportError:
         return None
 
-    def _extract_sync() -> dict[str, Any] | None:
+    def _run_extract() -> dict[str, Any] | None:
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
-            "http_headers": {"User-Agent": BROWSER_USER_AGENT},
+            "http_headers": {
+                "User-Agent": DESKTOP_USER_AGENT,
+                "Referer": "https://www.tiktok.com/",
+            },
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            extracted = ydl.extract_info(target_url, download=False)
-            return extracted if isinstance(extracted, dict) else None
+            info = ydl.extract_info(target_url, download=False)
+            return info if isinstance(info, dict) else None
 
     try:
-        info = await asyncio.to_thread(_extract_sync)
-        if not info:
-            return None
-        clean_url = _select_clean_ytdlp_format(info)
-        if not clean_url:
-            return None
-        title = str(info.get("title") or "Video TikTok không logo").strip()
-        thumb = _normalize_external_url(str(info.get("thumbnail") or ""))
-        resolved = _normalize_external_url(str(info.get("webpage_url") or "")) or target_url
-        return ParsedVideoMedia(
-            title=title,
-            thumbnail_url=thumb,
-            video_url=clean_url,
-            source="ytdlp_play_addr_clean",
-            resolved_url=resolved,
-        )
+        info = await asyncio.to_thread(_run_extract)
     except Exception as exc:
-        logger.debug("TikTok yt-dlp extractor failed: %s", exc)
+        logger.warning("TikTok yt-dlp fallback error: %s", exc)
         return None
 
-
-def _extract_tiktok_from_web_html(body: str, resolved_url: str) -> ParsedVideoMedia | None:
-    match = TIKTOK_REHYDRATION_RE.search(body)
-    if not match:
+    if not info:
         return None
-    try:
-        raw_json = json.loads(html.unescape(match.group(1)))
-    except json.JSONDecodeError:
+    clean_url = _select_clean_ytdlp_format(info)
+    if not clean_url:
         return None
+    title = str(info.get("title") or "Video TikTok không logo").strip()
+    thumb = _normalize_external_url(str(info.get("thumbnail") or ""))
+    return ParsedVideo(
+        title=title,
+        thumbnail_url=thumb,
+        video_url=clean_url,
+        source="ytdlp_play_addr_clean",
+        resolved_url=str(info.get("webpage_url") or target_url),
+    )
 
-    scope = raw_json.get("__DEFAULT_SCOPE__") if isinstance(raw_json, dict) else None
-    detail = scope.get("webapp.video-detail") if isinstance(scope, dict) else None
-    item = detail.get("itemInfo", {}).get("itemStruct") if isinstance(detail, dict) else None
-    if not isinstance(item, dict):
-        return None
 
-    video = item.get("video")
-    if not isinstance(video, dict):
-        return None
+def _extract_tiktok_from_web_html(body: str, resolved_url: str) -> ParsedVideo | None:
+    """Parse TikTok web JSON state for playAddr/PlayAddr (strictly ignoring downloadAddr)."""
+    for match in SCRIPT_JSON_RE.finditer(body):
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
 
-    # Strictly prefer bitrateInfo[*].PlayAddr or playAddr; NEVER read downloadAddr!
-    candidates: list[str] = []
-    for entry in video.get("bitrateInfo") or []:
-        if isinstance(entry, dict):
-            play_addr = entry.get("PlayAddr")
-            if isinstance(play_addr, dict):
-                for url in play_addr.get("UrlList") or []:
-                    norm = _normalize_external_url(str(url))
-                    if norm:
-                        candidates.append(norm)
-    if video.get("playAddr"):
-        norm = _normalize_external_url(str(video["playAddr"]))
-        if norm:
-            candidates.append(norm)
+        item_struct: dict[str, Any] | None = None
+        scope = payload.get("__DEFAULT_SCOPE__") if isinstance(payload, dict) else None
+        if isinstance(scope, dict):
+            detail = scope.get("webapp.video-detail")
+            if isinstance(detail, dict):
+                item_info = detail.get("itemInfo")
+                if isinstance(item_info, dict) and isinstance(item_info.get("itemStruct"), dict):
+                    item_struct = item_info["itemStruct"]
 
-    for candidate in candidates:
-        if not _is_watermarked_video_url(candidate):
-            title = str(item.get("desc") or "Video TikTok không logo").strip()
-            cover = _normalize_external_url(str(video.get("originCover") or video.get("cover") or ""))
-            return ParsedVideoMedia(
-                title=title,
-                thumbnail_url=cover,
-                video_url=candidate,
-                source="tiktok_web_play_addr",
-                resolved_url=resolved_url,
-            )
+        if item_struct is None and isinstance(payload, dict):
+            item_module = payload.get("ItemModule")
+            if isinstance(item_module, dict) and item_module:
+                first_item = next(iter(item_module.values()), None)
+                if isinstance(first_item, dict):
+                    item_struct = first_item
+
+        if not item_struct:
+            continue
+
+        video_obj = item_struct.get("video")
+        if not isinstance(video_obj, dict):
+            continue
+
+        candidates: list[str] = []
+        for entry in video_obj.get("bitrateInfo") or []:
+            if not isinstance(entry, dict):
+                continue
+            play_addr_obj = entry.get("PlayAddr") or entry.get("playAddr")
+            if isinstance(play_addr_obj, dict):
+                for raw_u in play_addr_obj.get("UrlList") or []:
+                    if isinstance(raw_u, str):
+                        candidates.append(raw_u)
+
+        play_addr = video_obj.get("playAddr")
+        if isinstance(play_addr, str):
+            candidates.append(play_addr)
+        elif isinstance(play_addr, dict):
+            for raw_u in play_addr.get("UrlList") or []:
+                if isinstance(raw_u, str):
+                    candidates.append(raw_u)
+
+        for raw_candidate in candidates:
+            normalized = _normalize_external_url(raw_candidate)
+            if normalized and not _is_watermarked_video_url(normalized):
+                title = str(item_struct.get("desc") or "Video TikTok không logo").strip()
+                thumb = _normalize_external_url(
+                    str(video_obj.get("originCover") or video_obj.get("cover") or "")
+                )
+                return ParsedVideo(
+                    title=title,
+                    thumbnail_url=thumb,
+                    video_url=normalized,
+                    source="tiktok_web_play_addr",
+                    resolved_url=resolved_url,
+                )
     return None
 
 
 async def _parse_tiktok_no_watermark(
     client: httpx.AsyncClient,
     target_url: str,
-) -> ParsedVideoMedia | None:
-    # 1. Primary: TikWM API forcing hd=1 -> STRICTLY hdplay first, then play (NEVER wmplay!)
+) -> ParsedVideo | None:
+    """Resolve no-watermark TikTok stream prioritizing hdplay -> play, never wmplay/downloadAddr."""
     try:
         resp = await client.get(
             f"https://www.tikwm.com/api/?url={quote(target_url, safe='')}&hd=1",
-            headers={"Referer": "https://www.tikwm.com/"},
+            headers={"Referer": "https://www.tikwm.com/", "Accept": "application/json"},
             timeout=10.0,
         )
         if resp.status_code == 200:
             payload = resp.json()
-            data = payload.get("data") if payload.get("code") == 0 else None
-            if isinstance(data, dict):
+            if payload.get("code") == 0 and isinstance(payload.get("data"), dict):
+                data = payload["data"]
                 title = str(data.get("title") or "Video TikTok không logo").strip()
-                raw_cover = str(data.get("origin_cover") or data.get("cover") or "")
-                cover = _normalize_external_url(raw_cover, base="https://www.tikwm.com")
-                for key, src_name in (("hdplay", "tikwm_hdplay"), ("play", "tikwm_play")):
-                    raw_play = data.get(key)
-                    if not raw_play:
+                cover = _normalize_external_url(
+                    str(data.get("origin_cover") or data.get("cover") or ""),
+                    base="https://www.tikwm.com",
+                )
+                # MUST prefer hdplay -> play; strictly ignore wmplay/downloadAddr
+                for key, source_name in (("hdplay", "tikwm_hdplay"), ("play", "tikwm_play")):
+                    raw_media = data.get(key)
+                    if not isinstance(raw_media, str):
                         continue
-                    clean_url = _normalize_external_url(str(raw_play), base="https://www.tikwm.com")
-                    if clean_url and not _is_watermarked_video_url(clean_url):
-                        return ParsedVideoMedia(
+                    candidate = _normalize_external_url(raw_media, base="https://www.tikwm.com")
+                    if candidate and not _is_watermarked_video_url(candidate):
+                        return ParsedVideo(
                             title=title,
                             thumbnail_url=cover,
-                            video_url=clean_url,
-                            source=src_name,
+                            video_url=candidate,
+                            source=source_name,
                             resolved_url=target_url,
                         )
     except Exception as exc:
-        logger.warning("TikTok tikwm parser failed: %s", exc)
+        logger.warning("TikWM API error, falling back: %s", exc)
 
-    # 2. Secondary: yt-dlp with clean play_addr format selection (if installed)
     ytdlp_result = await _parse_tiktok_via_ytdlp(target_url)
-    if ytdlp_result:
+    if ytdlp_result is not None:
         return ytdlp_result
 
-    # 3. Tertiary: Direct TikTok HTML hydration state (playAddr, never downloadAddr)
     try:
-        page_resp = await client.get(
+        web_resp = await client.get(
             target_url,
             headers={"Referer": "https://www.tiktok.com/"},
             follow_redirects=True,
             timeout=10.0,
         )
-        if page_resp.status_code < 400:
-            return _extract_tiktok_from_web_html(page_resp.text, str(page_resp.url))
+        if web_resp.status_code == 200:
+            return _extract_tiktok_from_web_html(web_resp.text[:500_000], str(web_resp.url))
     except Exception as exc:
-        logger.warning("TikTok web state parser failed: %s", exc)
+        logger.warning("TikTok HTML state fallback error: %s", exc)
+
     return None
 
 
 # ---------------------------------------------------------------------------
-# Shopee Video No-Watermark Parsers
+# Shopee Video No-Watermark Extractors
 # ---------------------------------------------------------------------------
 
 
-def _extract_shopee_video_ids(resolved_url: str, html_body: str = "") -> dict[str, str]:
+def _extract_shopee_video_ids(resolved_url: str, body: str) -> dict[str, str]:
     ids: dict[str, str] = {}
     parsed = urlparse(resolved_url)
-    qs = parse_qs(parsed.query)
+    query = parse_qs(parsed.query)
 
-    for key in ("post_id", "postId", "feed_id", "feedId"):
-        if qs.get(key):
-            ids["post_id"] = qs[key][0].strip()
-            break
-    for key in ("video_id", "videoId", "media_id", "id"):
-        if qs.get(key):
-            ids["video_id"] = qs[key][0].strip()
-            break
+    for q_key, target_key in (
+        ("post_id", "post_id"),
+        ("postId", "post_id"),
+        ("feed_id", "post_id"),
+        ("feedId", "post_id"),
+        ("video_id", "video_id"),
+        ("videoId", "video_id"),
+        ("media_id", "video_id"),
+        ("id", "video_id"),
+    ):
+        vals = query.get(q_key)
+        if vals and vals[0].strip():
+            ids.setdefault(target_key, vals[0].strip())
 
     path_match = SHOPEE_PATH_ID_RE.search(parsed.path)
-    if path_match and "post_id" not in ids and "video_id" not in ids:
-        ids["post_id"] = path_match.group(1)
+    if path_match:
+        ids.setdefault("post_id", path_match.group(1))
+        ids.setdefault("video_id", path_match.group(1))
 
-    if html_body:
-        for field_name, val in SHOPEE_JSON_ID_RE.findall(html_body[:300_000]):
-            lowered = field_name.lower()
-            if "post" in lowered or "feed" in lowered:
-                ids.setdefault("post_id", val)
-            else:
-                ids.setdefault("video_id", val)
+    for match in SHOPEE_JSON_ID_RE.finditer(body):
+        raw_key = match.group("key").lower()
+        val = match.group("val").strip()
+        if "post" in raw_key or "feed" in raw_key:
+            ids.setdefault("post_id", val)
+        else:
+            ids.setdefault("video_id", val)
 
     return ids
 
 
-def _search_shopee_json_for_clean_video(
-    obj: Any,
-    in_blacklist: bool = False,
-) -> tuple[str | None, str | None, str | None, str | None]:
-    """
-    Walk JSON payload looking for clean Shopee video URL + title + cover.
-    Returns (video_url, source_tag, title, cover_url).
-    Strictly ignores watermarked/og_video keys and URLs with _wm/watermark markers.
-    """
-    best_tier2: tuple[str, str] | None = None
-    best_tier3: tuple[str, str] | None = None
-    found_title: str | None = None
-    found_cover: str | None = None
+def _walk_shopee_json_candidates(
+    node: Any,
+    candidates: list[tuple[int, str, str]],
+    metadata: dict[str, str],
+) -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            lowered_key = str(key).lower()
+            if any(bad in lowered_key for bad in SHOPEE_BLACKLIST_KEYS):
+                continue
 
-    def _walk(node: Any, blocked: bool) -> tuple[str, str] | None:
-        nonlocal best_tier2, best_tier3, found_title, found_cover
-
-        if isinstance(node, dict):
-            if found_title is None:
-                for tk in ("title", "caption", "desc", "video_title", "feed_title"):
-                    val = node.get(tk)
-                    if isinstance(val, str) and len(val.strip()) >= 2:
-                        found_title = val.strip()
-                        break
-
-            if found_cover is None:
-                for ck in ("cover_url", "origin_cover", "thumb_url", "cover", "thumbnail"):
-                    val = node.get(ck)
-                    norm = _normalize_external_url(str(val)) if isinstance(val, str) else None
-                    if norm:
-                        found_cover = norm
-                        break
-
-            # Tier 1 keys (origin_video_url) checked before recursion
-            if not blocked:
-                for key in SHOPEE_PRIORITY_KEYS_TIER1:
-                    val = node.get(key)
-                    if isinstance(val, str):
-                        norm = _normalize_external_url(val)
-                        if norm and not _is_watermarked_video_url(norm):
-                            return norm, "origin_video_url"
-
-                for key in SHOPEE_PRIORITY_KEYS_TIER2:
-                    val = node.get(key)
-                    if isinstance(val, str):
-                        norm = _normalize_external_url(val)
-                        if norm and not _is_watermarked_video_url(norm) and best_tier2 is None:
-                            best_tier2 = (norm, "video_url")
-
-            for key, child in node.items():
-                lowered = str(key).lower()
-                child_blocked = blocked or (
-                    lowered in SHOPEE_BLACKLIST_JSON_KEYS
-                    or "watermark" in lowered
-                    or lowered.startswith("wm_")
-                    or lowered.endswith("_wm")
-                )
-                hit = _walk(child, child_blocked)
-                if hit is not None:
-                    return hit
-
-        elif isinstance(node, list):
-            for child in node:
-                hit = _walk(child, blocked)
-                if hit is not None:
-                    return hit
-
-        elif isinstance(node, str) and not blocked and best_tier3 is None:
-            norm = _normalize_external_url(node)
-            if (
-                norm
-                and not _is_watermarked_video_url(norm)
-                and any(
-                    host in urlparse(norm).netloc.lower()
-                    for host in ("cvf.shopee.vn", "sv.shopee.vn", "cf.shopee.vn", "mms", "vod.shopee")
-                )
-                and (".mp4" in norm.lower() or "/file/" in norm.lower() or "mms" in norm.lower())
-            ):
-                best_tier3 = (norm, "clean_cdn_url")
-
-        return None
-
-    tier1_hit = _walk(obj, in_blacklist)
-    if tier1_hit is not None:
-        return tier1_hit[0], tier1_hit[1], found_title, found_cover
-    if best_tier2 is not None:
-        return best_tier2[0], best_tier2[1], found_title, found_cover
-    if best_tier3 is not None:
-        return best_tier3[0], best_tier3[1], found_title, found_cover
-    return None, None, found_title, found_cover
+            if isinstance(value, str):
+                if lowered_key in ("title", "caption", "desc", "description") and value.strip():
+                    metadata.setdefault("title", value.strip())
+                elif lowered_key in ("cover", "cover_url", "thumb_url", "thumbnail"):
+                    norm_cover = _normalize_external_url(value)
+                    if norm_cover:
+                        metadata.setdefault("thumbnail_url", norm_cover)
+                else:
+                    norm_url = _normalize_external_url(value)
+                    if norm_url and not _is_watermarked_video_url(norm_url):
+                        if any(key == k for k in SHOPEE_TIER1_KEYS):
+                            candidates.append((1, f"origin_video_url:{key}", norm_url))
+                        elif any(key == k for k in SHOPEE_TIER2_KEYS):
+                            candidates.append((2, f"video_url:{key}", norm_url))
+                        elif CLEAN_SHOPEE_CDN_URL_RE.match(norm_url):
+                            candidates.append((3, "clean_cdn_url", norm_url))
+            elif isinstance(value, (dict, list)):
+                _walk_shopee_json_candidates(value, candidates, metadata)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_shopee_json_candidates(item, candidates, metadata)
 
 
-def _extract_shopee_from_html_state(body: str) -> tuple[str | None, str | None, str | None, str | None]:
-    """Extract clean Shopee video fields from HTML JSON state, NEVER from og:video meta tags."""
-    # Explicitly strip og:video / twitter:player meta tags before inspecting HTML!
-    sanitized_html = META_VIDEO_TAG_RE.sub("", body[:400_000])
+def _extract_clean_shopee_from_json_payload(
+    payload: Any,
+    source_prefix: str,
+) -> tuple[str | None, str | None, str | None, str | None, int]:
+    candidates: list[tuple[int, str, str]] = []
+    metadata: dict[str, str] = {}
+    _walk_shopee_json_candidates(payload, candidates, metadata)
+    if not candidates:
+        return None, None, metadata.get("title"), metadata.get("thumbnail_url"), 99
+    candidates.sort(key=lambda item: item[0])
+    tier, field_hint, clean_url = candidates[0]
+    source_name = f"{source_prefix}_{field_hint.split(':', maxsplit=1)[0]}"
+    return clean_url, source_name, metadata.get("title"), metadata.get("thumbnail_url"), tier
 
-    # 1. Inspect JSON objects embedded inside <script> tags (__NEXT_DATA__, initial state, etc.)
-    for script_content in SCRIPT_JSON_RE.findall(sanitized_html):
-        stripped = script_content.strip()
-        if not stripped:
-            continue
 
-        json_candidates: list[str] = []
-        if stripped.startswith("{") and stripped.endswith("}"):
-            json_candidates.append(stripped)
-        elif "=" in stripped and ("origin_video_url" in stripped or "video_url" in stripped):
-            brace_idx = stripped.find("{")
-            last_brace = stripped.rfind("}")
-            if brace_idx != -1 and last_brace > brace_idx:
-                json_candidates.append(stripped[brace_idx : last_brace + 1].rstrip("; "))
-
-        for candidate in json_candidates:
+def _extract_shopee_from_html_state(body: str) -> tuple[str | None, str | None, int]:
+    """Inspect Shopee HTML JSON state/regex for origin URLs while excluding og:video meta."""
+    for pattern in (SCRIPT_JSON_RE, STATE_ASSIGN_RE):
+        for match in pattern.finditer(body):
             try:
-                parsed = json.loads(candidate)
+                parsed_json = json.loads(match.group(1))
             except json.JSONDecodeError:
                 continue
-            video_url, src_tag, title, cover = _search_shopee_json_for_clean_video(parsed)
-            if video_url and src_tag:
-                return video_url, f"shopee_state_{src_tag}", title, cover
+            clean_url, source_name, _, _, tier = _extract_clean_shopee_from_json_payload(
+                parsed_json, "shopee_state"
+            )
+            if clean_url:
+                return clean_url, source_name, tier
 
-    # 2. Fallback: look for explicit origin_video_url / video_url JSON properties in sanitized script body
-    for key_pattern, tag in (
-        (r'"origin_video_url"\s*:\s*"(https?://[^"]+)"', "shopee_state_origin_video_url"),
-        (r'"video_url"\s*:\s*"(https?://[^"]+)"', "shopee_state_video_url"),
-    ):
-        for match in re.finditer(key_pattern, sanitized_html, re.IGNORECASE):
-            norm = _normalize_external_url(match.group(1))
-            if norm and not _is_watermarked_video_url(norm):
-                return norm, tag, None, None
+    # Strip <meta og:video / twitter:player> tags strictly before scanning inline JS text
+    scrubbed_html = META_OG_VIDEO_STRIP_RE.sub("", body)
+    for match in SHOPEE_JSON_VIDEO_FIELD_RE.finditer(scrubbed_html):
+        raw_url = _normalize_external_url(match.group("url"))
+        if raw_url and not _is_watermarked_video_url(raw_url):
+            key_name = match.group("key").lower()
+            tier = 1 if "origin" in key_name else 2
+            tag = "shopee_state_origin_video_url" if tier == 1 else "shopee_state_video_url"
+            return raw_url, tag, tier
 
-    # 3. Final clean-CDN scan on sanitized non-meta body (strictly rejecting _wm/watermark)
-    for match in CLEAN_CDN_URL_RE.finditer(sanitized_html):
-        norm = _normalize_external_url(match.group(0))
-        if norm and not _is_watermarked_video_url(norm):
-            return norm, "shopee_state_clean_cdn", None, None
+    for match in CLEAN_SHOPEE_CDN_URL_RE.finditer(scrubbed_html):
+        raw_url = _normalize_external_url(match.group(0))
+        if (
+            raw_url
+            and not _is_watermarked_video_url(raw_url)
+            and any(ext in raw_url.lower() for ext in (".mp4", "/file/", "/vod/", "mms"))
+        ):
+            return raw_url, "shopee_state_clean_cdn_url", 3
+
+    return None, None, 99
+
+
+async def _query_shopee_video_apis(
+    client: httpx.AsyncClient,
+    ids: dict[str, str],
+) -> tuple[str | None, str | None, str | None, str | None]:
+    post_or_video = ids.get("post_id") or ids.get("video_id")
+    video_or_post = ids.get("video_id") or ids.get("post_id")
+    if not post_or_video:
+        return None, None, None, None
+
+    vid_param = quote(video_or_post or post_or_video)
+    endpoints = list(
+        dict.fromkeys(
+            [
+                f"https://sv.shopee.vn/api/v1/feed/detail?post_id={quote(post_or_video)}",
+                f"https://sv.shopee.vn/api/v1/video/detail?video_id={vid_param}",
+                f"https://sv.shopee.vn/api/v4/video/get_video_info?video_id={vid_param}",
+                f"https://shopee.vn/api/v4/video/get_video_info?video_id={vid_param}",
+            ]
+        )
+    )
+    api_headers = {
+        "User-Agent": DESKTOP_USER_AGENT,
+        "Referer": "https://sv.shopee.vn/",
+        "Accept": "application/json",
+    }
+
+    for api_url in endpoints:
+        try:
+            _ensure_public_url(api_url)
+            resp = await client.get(
+                api_url,
+                headers=api_headers,
+                follow_redirects=True,
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            clean_url, source_name, api_title, api_thumb, _ = (
+                _extract_clean_shopee_from_json_payload(payload, "shopee_api")
+            )
+            if clean_url:
+                return clean_url, source_name, api_title, api_thumb
+        except Exception:
+            continue
 
     return None, None, None, None
 
@@ -655,156 +687,109 @@ async def _resolve_shopee_target(
     client: httpx.AsyncClient,
     target_url: str,
 ) -> tuple[str, str]:
-    """Follow HTTP 3xx, universal-link redir, and HTML/JS redirects on short Shopee URLs."""
+    """Follow HTTP redirects (allow_redirects=True) and HTML/universal-link unwraps."""
     current_url = target_url
-    html_body = ""
+    last_body = ""
+    headers = {
+        "User-Agent": DESKTOP_USER_AGENT,
+        "Referer": "https://sv.shopee.vn/",
+        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+    }
 
     for _ in range(3):
         _ensure_public_url(current_url)
         resp = await client.get(
             current_url,
-            headers={"Referer": "https://sv.shopee.vn/"},
+            headers=headers,
             follow_redirects=True,
             timeout=10.0,
         )
         current_url = str(resp.url)
-        html_body = resp.text[:400_000]
+        last_body = resp.text[:400_000]
 
         parsed = urlparse(current_url)
-        qs = parse_qs(parsed.query)
-        next_hop: str | None = None
-        if qs.get("redir"):
-            next_hop = unquote(qs["redir"][0])
-        elif not _extract_shopee_video_ids(current_url, html_body):
-            meta_match = META_REFRESH_URL_RE.search(html_body)
-            js_match = JS_REDIRECT_URL_RE.search(html_body)
-            raw_hop = (
-                meta_match.group(1) if meta_match else (js_match.group(1) if js_match else None)
-            )
-            if raw_hop:
-                next_hop = _normalize_external_url(raw_hop, base=current_url)
-
-        if next_hop and next_hop != current_url:
-            _ensure_public_url(next_hop)
-            current_url = next_hop
+        redir_values = parse_qs(parsed.query).get("redir")
+        if redir_values and redir_values[0].startswith(("http://", "https://")):
+            current_url = unquote(redir_values[0])
             continue
+
+        refresh_match = META_REFRESH_RE.search(last_body)
+        if refresh_match:
+            next_url = _normalize_external_url(refresh_match.group(1), base=current_url)
+            if next_url and next_url != current_url:
+                current_url = next_url
+                continue
         break
 
-    return current_url, html_body
-
-
-async def _query_shopee_video_apis(
-    client: httpx.AsyncClient,
-    ids: dict[str, str],
-) -> tuple[str | None, str | None, str | None, str | None]:
-    endpoints: list[str] = []
-    post_id = ids.get("post_id")
-    video_id = ids.get("video_id")
-
-    if post_id:
-        endpoints.append(f"https://sv.shopee.vn/api/v1/feed/detail?post_id={quote(post_id)}")
-    if video_id:
-        endpoints.extend(
-            [
-                f"https://sv.shopee.vn/api/v1/video/detail?video_id={quote(video_id)}",
-                f"https://sv.shopee.vn/api/v4/video/get_video_info?video_id={quote(video_id)}",
-                f"https://shopee.vn/api/v4/video/get_video_info?video_id={quote(video_id)}",
-            ]
-        )
-    elif post_id:
-        endpoints.extend(
-            [
-                f"https://sv.shopee.vn/api/v1/video/detail?video_id={quote(post_id)}",
-                f"https://shopee.vn/api/v4/video/get_video_info?video_id={quote(post_id)}",
-            ]
-        )
-
-    api_headers = {
-        "User-Agent": BROWSER_USER_AGENT,
-        "Referer": "https://sv.shopee.vn/",
-        "Accept": "application/json, text/plain, */*",
-    }
-
-    for endpoint in dict.fromkeys(endpoints):
-        try:
-            _ensure_public_url(endpoint)
-            api_resp = await client.get(endpoint, headers=api_headers, timeout=6.0)
-            if api_resp.status_code != 200:
-                continue
-            payload = api_resp.json()
-            video_url, src_tag, title, cover = _search_shopee_json_for_clean_video(payload)
-            if video_url and src_tag:
-                return video_url, f"shopee_api_{src_tag}", title, cover
-        except Exception as exc:
-            logger.debug("Shopee API endpoint %s failed: %s", endpoint, exc)
-            continue
-
-    return None, None, None, None
+    return current_url, last_body
 
 
 async def _parse_shopee_video_no_watermark(
     client: httpx.AsyncClient,
     target_url: str,
-) -> ParsedVideoMedia | None:
+) -> tuple[ParsedVideo | None, str, str, str | None]:
+    """Resolve Shopee short link, extract real video_id, and fetch origin/clean stream URL."""
     resolved_url = target_url
-    html_body = ""
+    title = "Shopee Video Affiliate"
+    thumb: str | None = None
+
     try:
-        resolved_url, html_body = await _resolve_shopee_target(client, target_url)
+        resolved_url, body = await _resolve_shopee_target(client, target_url)
+        title_match = OG_TITLE_RE.search(body)
+        image_match = OG_IMAGE_RE.search(body)
+        if title_match:
+            title = html.unescape(title_match.group(1)).strip() or title
+        if image_match:
+            thumb = html.unescape(image_match.group(1)).strip()
+
+        state_url, state_source, state_tier = _extract_shopee_from_html_state(body)
+        if state_url and state_source and state_tier == 1:
+            return (
+                ParsedVideo(
+                    title=title,
+                    thumbnail_url=thumb,
+                    video_url=state_url,
+                    source=state_source,
+                    resolved_url=resolved_url,
+                ),
+                resolved_url,
+                title,
+                thumb,
+            )
+
+        ids = _extract_shopee_video_ids(resolved_url, body)
+        api_url, api_source, api_title, api_thumb = await _query_shopee_video_apis(client, ids)
+        if api_url and api_source:
+            return (
+                ParsedVideo(
+                    title=api_title or title,
+                    thumbnail_url=api_thumb or thumb,
+                    video_url=api_url,
+                    source=api_source,
+                    resolved_url=resolved_url,
+                ),
+                resolved_url,
+                api_title or title,
+                api_thumb or thumb,
+            )
+
+        if state_url and state_source:
+            return (
+                ParsedVideo(
+                    title=title,
+                    thumbnail_url=thumb,
+                    video_url=state_url,
+                    source=state_source,
+                    resolved_url=resolved_url,
+                ),
+                resolved_url,
+                title,
+                thumb,
+            )
     except Exception as exc:
-        logger.warning("Shopee redirect/page fetch failed: %s", exc)
-        return None
+        logger.warning("Shopee Video parser fallback triggered: %s", exc)
 
-    ids = _extract_shopee_video_ids(resolved_url, html_body)
-    logger.info(
-        "Shopee video resolved url=%s extracted_ids=%s",
-        resolved_url,
-        ids,
-    )
-
-    state_url, state_src, state_title, state_cover = _extract_shopee_from_html_state(html_body)
-
-    # Prefer Shopee JSON API when IDs exist (especially if HTML didn't yield origin_video_url)
-    api_url: str | None = None
-    api_src: str | None = None
-    api_title: str | None = None
-    api_cover: str | None = None
-    if ids and state_src != "shopee_state_origin_video_url":
-        api_url, api_src, api_title, api_cover = await _query_shopee_video_apis(client, ids)
-
-    # Pick clean URL strictly from API or non-meta HTML JSON state (NEVER og:video!)
-    final_url = api_url or state_url
-    final_src = api_src or state_src
-
-    og_title_match = OG_TITLE_RE.search(html_body)
-    og_image_match = OG_IMAGE_RE.search(html_body)
-    title = (
-        api_title
-        or state_title
-        or (html.unescape(og_title_match.group(1)).strip() if og_title_match else None)
-        or "Shopee Video Affiliate"
-    )
-    thumb = (
-        api_cover
-        or state_cover
-        or (_normalize_external_url(og_image_match.group(1)) if og_image_match else None)
-    )
-
-    if not final_url or not final_src or _is_watermarked_video_url(final_url):
-        return ParsedVideoMedia(
-            title=title,
-            thumbnail_url=thumb,
-            video_url="",
-            source="shopee_fallback",
-            resolved_url=resolved_url,
-        )
-
-    return ParsedVideoMedia(
-        title=title,
-        thumbnail_url=thumb,
-        video_url=final_url,
-        source=final_src,
-        resolved_url=resolved_url,
-    )
+    return None, resolved_url, title, thumb
 
 
 # ---------------------------------------------------------------------------
@@ -818,7 +803,7 @@ async def extract_video_no_watermark(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> VideoExtractResponse:
-    """Extract watermark-free MP4 metadata from TikTok or Shopee Video (10 points)."""
+    """Extract no-watermark MP4 metadata from TikTok or Shopee Video (10 points)."""
     raw_url = str(payload.url)
     _ensure_public_url(raw_url)
 
@@ -837,16 +822,13 @@ async def extract_video_no_watermark(
         )
 
     platform = detect_video_platform(raw_url)
-    headers = {
-        "User-Agent": BROWSER_USER_AGENT,
-        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
-    }
+    headers = {"User-Agent": DESKTOP_USER_AGENT}
 
     title = "Video Shopee / TikTok"
     thumbnail_url: str | None = None
     download_url = raw_url
-    proxy_download_url: str | None = None
     resolved_url = raw_url
+    proxy_download_url: str | None = None
     is_fallback = False
     is_watermark_free = False
     source = "fallback"
@@ -855,62 +837,48 @@ async def extract_video_no_watermark(
     async with httpx.AsyncClient(follow_redirects=True, headers=headers) as client:
         if platform == "tiktok":
             parsed = await _parse_tiktok_no_watermark(client, raw_url)
-            if parsed and parsed.video_url and not _is_watermarked_video_url(parsed.video_url):
+            if parsed is not None:
                 title = parsed.title
                 thumbnail_url = parsed.thumbnail_url
                 download_url = parsed.video_url
                 resolved_url = parsed.resolved_url
                 source = parsed.source
-                is_watermark_free = True
+                is_watermark_free = not _is_watermarked_video_url(download_url)
             else:
                 is_fallback = True
-                is_watermark_free = False
-                source = "tiktok_fallback"
                 title = "TikTok Video (Parser Fallback)"
                 download_url = raw_url
+                source = "tiktok_fallback"
                 notice = (
-                    "Nguồn TikTok hiện chưa trả về luồng không watermark; hệ thống đã chặn link "
-                    "dính logo và giữ link gốc để bạn thử lại sau ít phút."
+                    "Không tìm thấy luồng MP4 sạch không logo (hoặc API đang giới hạn tốc độ); "
+                    "hệ thống trả về link gốc để bạn thử lại sau ít phút."
                 )
         else:
-            parsed_shopee = await _parse_shopee_video_no_watermark(client, raw_url)
-            if parsed_shopee:
-                title = parsed_shopee.title
-                thumbnail_url = parsed_shopee.thumbnail_url
-                resolved_url = parsed_shopee.resolved_url
-                if (
-                    parsed_shopee.video_url
-                    and not _is_watermarked_video_url(parsed_shopee.video_url)
-                ):
-                    download_url = parsed_shopee.video_url
-                    source = parsed_shopee.source
-                    is_watermark_free = True
-                else:
-                    is_fallback = True
-                    is_watermark_free = False
-                    source = parsed_shopee.source
-                    download_url = resolved_url
-                    notice = (
-                        "Shopee Video chưa mở luồng MP4 gốc (đã loại bỏ link og:video dính logo). "
-                        "Bạn có thể mở link đích đã giải mã hoặc thử lại với link video trực tiếp."
-                    )
+            parsed_shopee, resolved_url, sp_title, sp_thumb = (
+                await _parse_shopee_video_no_watermark(client, raw_url)
+            )
+            title = sp_title
+            thumbnail_url = sp_thumb
+            if parsed_shopee is not None:
+                download_url = parsed_shopee.video_url
+                source = parsed_shopee.source
+                is_watermark_free = not _is_watermarked_video_url(download_url)
             else:
                 is_fallback = True
-                is_watermark_free = False
-                source = "shopee_fallback"
                 download_url = resolved_url
+                source = "shopee_fallback"
                 notice = (
-                    "Shopee Video bảo vệ luồng MP4 trực tiếp qua Anti-bot; đã giải mã URL đích "
-                    "an toàn."
+                    "Shopee Video chưa trả luồng gốc không logo qua API (có thể bị Anti-bot); "
+                    "hệ thống đã bỏ qua bản og:video dính logo và giải mã URL đích sạch."
                 )
 
     if is_watermark_free and download_url.startswith(("http://", "https://")):
-        filename = _sanitize_download_filename(title, platform)
-        signed_token = create_download_proxy_token(download_url, platform, filename)
-        proxy_download_url = f"/api/video/download?token={quote(signed_token, safe='')}"
+        safe_name = _sanitize_download_filename(title, platform)
+        proxy_token = _create_download_proxy_token(download_url, platform, safe_name)
+        proxy_download_url = f"/api/video/download?token={quote(proxy_token, safe='')}"
 
     logger.info(
-        "video.extract platform=%s source=%s is_watermark_free=%s is_fallback=%s resolved_url=%s download_url=%s",
+        "video.extract platform=%s source=%s clean=%s fallback=%s resolved=%s media=%s",
         platform,
         source,
         is_watermark_free,
@@ -947,95 +915,85 @@ async def extract_video_no_watermark(
 
 
 @router.get("/download")
-async def proxy_download_video(
+async def proxy_download_clean_video(
     token: str | None = Query(default=None),
     url: HttpUrl | None = Query(default=None),
     platform: Literal["tiktok", "shopee_video", "other"] = Query(default="other"),
     filename: str | None = Query(default=None),
-    credentials: HTTPAuthorizationCredentials | None = Depends(optional_bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> StreamingResponse:
-    """
-    Stream clean MP4 from upstream CDN with browser User-Agent + Referer headers
-    and Content-Disposition: attachment to bypass CDN 403 hotlink protection.
-    """
+    """Proxy-stream clean MP4 file with Referer + User-Agent and attachment headers."""
     if token:
-        target_url, resolved_platform, download_name = _decode_download_proxy_token(token)
-    elif url is not None:
-        if credentials is None or not credentials.credentials:
-            raise UnauthorizedError("Vui lòng đăng nhập hoặc dùng token tải hợp lệ")
-        try:
-            decode_token(credentials.credentials)
-        except ValueError as exc:
-            raise UnauthorizedError("Token xác thực không hợp lệ") from exc
+        target_url, resolved_platform, resolved_name = _decode_download_proxy_token(token)
+    elif url and credentials is not None:
+        decode_token(credentials.credentials)
         target_url = str(url)
         resolved_platform = platform
-        download_name = _sanitize_download_filename(filename, platform)
+        resolved_name = _sanitize_download_filename(filename or "video", platform)
     else:
-        raise AppError(
-            "Thiếu tham số token hoặc url để tải video",
-            status_code=status.HTTP_400_BAD_REQUEST,
-        )
+        raise UnauthorizedError("Thiếu token tải xuống hợp lệ hoặc thông tin đăng nhập")
 
     _ensure_public_url(target_url)
     if _is_watermarked_video_url(target_url):
         raise AppError(
-            "URL video đích chứa dấu hiệu watermark và đã bị chặn tải",
+            "Từ chối tải URL có dấu hiệu chứa watermark/logo",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
     cdn_headers = _build_cdn_headers(target_url, resolved_platform)
     client = httpx.AsyncClient(follow_redirects=True, timeout=60.0)
+    stream_ctx = client.stream("GET", target_url, headers=cdn_headers)
+
     try:
-        req = client.build_request("GET", target_url, headers=cdn_headers)
-        upstream = await client.send(req, stream=True)
+        upstream = await stream_ctx.__aenter__()
     except httpx.HTTPError as exc:
         await client.aclose()
-        logger.warning("Proxy download upstream error url=%s err=%s", target_url, exc)
         raise AppError(
-            f"Không thể kết nối CDN tải video: {exc}",
+            f"Không thể kết nối CDN video nguồn: {exc}",
             status_code=status.HTTP_502_BAD_GATEWAY,
         ) from exc
 
     if upstream.status_code >= 400:
         err_status = upstream.status_code
-        await upstream.aclose()
+        await stream_ctx.__aexit__(None, None, None)
         await client.aclose()
-        logger.warning(
-            "Proxy download upstream rejected status=%s url=%s referer=%s",
-            err_status,
-            target_url,
-            cdn_headers.get("Referer"),
-        )
+        logger.warning("video.download cdn_error status=%s url=%s", err_status, target_url)
         raise AppError(
-            f"CDN nguồn trả về mã lỗi HTTP {err_status}",
+            f"CDN nguồn từ chối tải xuống (HTTP {err_status})",
             status_code=status.HTTP_502_BAD_GATEWAY,
         )
 
-    media_type = (
-        upstream.headers.get("content-type", "video/mp4").split(";")[0].strip()
-        or "video/mp4"
-    )
-    utf8_name = quote(download_name, safe="")
-    response_headers: dict[str, str] = {
+    content_type = upstream.headers.get("content-type", "video/mp4")
+    content_length = upstream.headers.get("content-length")
+
+    async def _iter_chunks() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=65_536):
+                yield chunk
+        finally:
+            await stream_ctx.__aexit__(None, None, None)
+            await client.aclose()
+
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", resolved_name)
+    response_headers = {
         "Content-Disposition": (
-            f'attachment; filename="{download_name}"; filename*=UTF-8\'\'{utf8_name}'
+            f'attachment; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(resolved_name)}"
         ),
         "Cache-Control": "no-store",
     }
-    if upstream.headers.get("content-length"):
-        response_headers["Content-Length"] = upstream.headers["content-length"]
+    if content_length:
+        response_headers["Content-Length"] = content_length
 
-    async def _stream_body() -> AsyncIterator[bytes]:
-        try:
-            async for chunk in upstream.aiter_bytes(65_536):
-                yield chunk
-        finally:
-            await upstream.aclose()
-            await client.aclose()
-
+    logger.info(
+        "video.download streaming platform=%s filename=%s target=%s",
+        resolved_platform,
+        ascii_name,
+        target_url,
+    )
     return StreamingResponse(
-        _stream_body(),
-        media_type=media_type,
+        _iter_chunks(),
+        media_type=content_type,
         headers=response_headers,
     )
 
