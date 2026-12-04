@@ -97,9 +97,11 @@ export function LinksPage() {
           <form onSubmit={handleSubmit} className="grid gap-3 md:grid-cols-12">
             <Input
               type="url"
-              className="md:col-span-5"
+              containerClassName="md:col-span-5"
               value={originalUrl}
               onChange={(e) => setOriginalUrl(e.target.value)}
+              onClear={() => setOriginalUrl("")}
+              clearLabel="Xóa link"
               placeholder="Dán link đích (VD: https://shopee.vn/...)"
               required
             />

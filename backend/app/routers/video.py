@@ -37,6 +37,10 @@ DESKTOP_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+MOBILE_USER_AGENT = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+)
 
 OG_TITLE_RE = re.compile(
     r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
@@ -72,18 +76,23 @@ SHOPEE_JSON_ID_RE = re.compile(
     re.IGNORECASE,
 )
 SHOPEE_JSON_VIDEO_FIELD_RE = re.compile(
-    r'"(?P<key>origin_?video_?url|original_video_url|video_?url|play_?url|playback_url)"'
-    r'\s*:\s*"(?P<url>https?:\\?/\\?/[^"]+)"',
+    r'"(?P<key>origin_?video_?url|originVideoUrl|original_video_url|video_?url|videoUrl|'
+    r'play_?url|playUrl|playback_?url|playbackUrl)"\s*:\s*"(?P<url>https?:\\?/\\?/[^"]+)"',
     re.IGNORECASE,
 )
 CLEAN_SHOPEE_CDN_URL_RE = re.compile(
-    r"https://(?:[^\s\"'<>\\]*(?:cvf\.shopee\.vn|sv\.shopee\.vn|cf\.shopee\.vn|"
-    r"mms|vod\.shopee)[^\s\"'<>\\]*)",
+    r"https://(?:[^\s\"'<>\\]*(?:susercontent\.com|cvf\.shopee\.vn|sv\.shopee\.vn|"
+    r"cf\.shopee\.vn|mms|vod\.shopee)[^\s\"'<>\\]*)",
+    re.IGNORECASE,
+)
+SHOPEE_WM_SUFFIX_RE = re.compile(
+    r"(?:\.160000\d+|_wm)(?=\.mp4(?:[?#]|$))",
     re.IGNORECASE,
 )
 WATERMARK_URL_RE = re.compile(
-    r"(?:wmplay|download_?addr|(?<![a-z])(?:_wm|-wm)(?=[./?&#_-]|$)|/wm/|"
-    r"watermarked|(?:^|[?&])(?:wm|watermark|logo|is_wm)=1(?:&|$))",
+    r"(?:wmplay|download_?addr|(?:_wm|-wm)(?=[./?&#_-]|$)|"
+    r"\.160000\d+(?=\.mp4(?:[?#]|$))|/wm/|watermarked|"
+    r"(?:^|[?&])(?:wm|watermark|logo|is_wm)=1(?:&|$))",
     re.IGNORECASE,
 )
 NO_WATERMARK_PHRASE_RE = re.compile(
@@ -91,18 +100,16 @@ NO_WATERMARK_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 
-SHOPEE_BLACKLIST_KEYS = frozenset(
+SHOPEE_BLACKLIST_SUBSTRINGS = frozenset(
     {
-        "og_video",
+        "ogvideo",
         "og:video",
-        "wm_video_url",
-        "watermark_video_url",
-        "watermark_url",
-        "watermarked_url",
-        "share_video_url",
-        "download_url_wm",
-        "wm_url",
-        "twitter:player:stream",
+        "wmvideo",
+        "watermark",
+        "sharevideo",
+        "downloadurlwm",
+        "wmurl",
+        "twitter:player",
     }
 )
 SHOPEE_TIER1_KEYS = (
@@ -287,7 +294,10 @@ def _build_cdn_headers(target_url: str, platform: str) -> dict[str, str]:
     ):
         headers["Referer"] = "https://www.tiktok.com/"
         headers["Origin"] = "https://www.tiktok.com"
-    elif platform == "shopee_video" or "shopee" in host or "shp.ee" in host:
+    elif platform == "shopee_video" or any(
+        marker in host for marker in ("shopee", "shp.ee", "susercontent")
+    ):
+        headers["User-Agent"] = MOBILE_USER_AGENT
         headers["Referer"] = "https://sv.shopee.vn/"
         headers["Origin"] = "https://sv.shopee.vn"
     return headers
@@ -549,15 +559,75 @@ def _extract_shopee_video_ids(resolved_url: str, body: str) -> dict[str, str]:
     return ids
 
 
+def _is_shopee_cdn_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "susercontent.com" in host or "cvf.shopee.vn" in host
+
+
+def _build_stripped_shopee_clean_url(raw_url: str) -> str | None:
+    if not _is_shopee_cdn_host(raw_url):
+        return None
+    if not SHOPEE_WM_SUFFIX_RE.search(raw_url):
+        return None
+    stripped = SHOPEE_WM_SUFFIX_RE.sub("", raw_url)
+    return stripped if stripped != raw_url else None
+
+
+async def _resolve_clean_shopee_cdn_url(
+    client: httpx.AsyncClient,
+    raw_url: str,
+) -> tuple[str, bool]:
+    """Strip .160000xx / _wm suffix on Shopee CDN URLs and verify clean MP4 via HEAD."""
+    candidate_clean = _build_stripped_shopee_clean_url(raw_url)
+    if not candidate_clean:
+        is_clean = not _is_watermarked_video_url(raw_url)
+        logger.info(f"Shopee extracted raw_url={raw_url} clean_url={raw_url}")
+        return raw_url, is_clean
+
+    _ensure_public_url(candidate_clean)
+    head_headers = {
+        "User-Agent": MOBILE_USER_AGENT,
+        "Referer": "https://sv.shopee.vn/",
+    }
+    clean_url = raw_url
+    is_clean = False
+    try:
+        head_resp = await client.head(
+            candidate_clean,
+            headers=head_headers,
+            follow_redirects=True,
+            timeout=6.0,
+        )
+        ctype = head_resp.headers.get("content-type", "").lower()
+        if head_resp.status_code == 200 and "video/mp4" in ctype:
+            clean_url = candidate_clean
+            is_clean = True
+    except Exception as exc:
+        logger.warning("Shopee clean URL HEAD probe error (%s): %s", candidate_clean, exc)
+
+    logger.info(f"Shopee extracted raw_url={raw_url} clean_url={clean_url}")
+    return clean_url, is_clean
+
+
+def _shopee_candidate_wm_penalty(url: str) -> int | None:
+    """Return 0 for clean URLs, 1 for probeable Shopee CDN suffixes, else None."""
+    if not _is_watermarked_video_url(url):
+        return 0
+    if _build_stripped_shopee_clean_url(url) is not None:
+        return 1
+    return None
+
+
 def _walk_shopee_json_candidates(
     node: Any,
-    candidates: list[tuple[int, str, str]],
+    candidates: list[tuple[int, int, str, str]],
     metadata: dict[str, str],
 ) -> None:
     if isinstance(node, dict):
         for key, value in node.items():
             lowered_key = str(key).lower()
-            if any(bad in lowered_key for bad in SHOPEE_BLACKLIST_KEYS):
+            normalized_key = lowered_key.replace("_", "").replace("-", "")
+            if any(bad in normalized_key for bad in SHOPEE_BLACKLIST_SUBSTRINGS):
                 continue
 
             if isinstance(value, str):
@@ -569,13 +639,16 @@ def _walk_shopee_json_candidates(
                         metadata.setdefault("thumbnail_url", norm_cover)
                 else:
                     norm_url = _normalize_external_url(value)
-                    if norm_url and not _is_watermarked_video_url(norm_url):
-                        if any(key == k for k in SHOPEE_TIER1_KEYS):
-                            candidates.append((1, f"origin_video_url:{key}", norm_url))
-                        elif any(key == k for k in SHOPEE_TIER2_KEYS):
-                            candidates.append((2, f"video_url:{key}", norm_url))
+                    if norm_url:
+                        penalty = _shopee_candidate_wm_penalty(norm_url)
+                        if penalty is None:
+                            continue
+                        if key in SHOPEE_TIER1_KEYS:
+                            candidates.append((penalty, 1, f"origin_video_url:{key}", norm_url))
+                        elif key in SHOPEE_TIER2_KEYS:
+                            candidates.append((penalty, 2, f"video_url:{key}", norm_url))
                         elif CLEAN_SHOPEE_CDN_URL_RE.match(norm_url):
-                            candidates.append((3, "clean_cdn_url", norm_url))
+                            candidates.append((penalty, 3, "clean_cdn_url", norm_url))
             elif isinstance(value, (dict, list)):
                 _walk_shopee_json_candidates(value, candidates, metadata)
     elif isinstance(node, list):
@@ -586,52 +659,71 @@ def _walk_shopee_json_candidates(
 def _extract_clean_shopee_from_json_payload(
     payload: Any,
     source_prefix: str,
-) -> tuple[str | None, str | None, str | None, str | None, int]:
-    candidates: list[tuple[int, str, str]] = []
+) -> tuple[str | None, str | None, str | None, str | None, int, int]:
+    candidates: list[tuple[int, int, str, str]] = []
     metadata: dict[str, str] = {}
     _walk_shopee_json_candidates(payload, candidates, metadata)
     if not candidates:
-        return None, None, metadata.get("title"), metadata.get("thumbnail_url"), 99
-    candidates.sort(key=lambda item: item[0])
-    tier, field_hint, clean_url = candidates[0]
+        return None, None, metadata.get("title"), metadata.get("thumbnail_url"), 99, 99
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    penalty, tier, field_hint, raw_url = candidates[0]
     source_name = f"{source_prefix}_{field_hint.split(':', maxsplit=1)[0]}"
-    return clean_url, source_name, metadata.get("title"), metadata.get("thumbnail_url"), tier
+    return (
+        raw_url,
+        source_name,
+        metadata.get("title"),
+        metadata.get("thumbnail_url"),
+        tier,
+        penalty,
+    )
 
 
-def _extract_shopee_from_html_state(body: str) -> tuple[str | None, str | None, int]:
+def _extract_shopee_from_html_state(body: str) -> tuple[str | None, str | None, int, int]:
     """Inspect Shopee HTML JSON state/regex for origin URLs while excluding og:video meta."""
+    ranked_matches: list[tuple[int, int, str, str]] = []
+
     for pattern in (SCRIPT_JSON_RE, STATE_ASSIGN_RE):
         for match in pattern.finditer(body):
             try:
                 parsed_json = json.loads(match.group(1))
             except json.JSONDecodeError:
                 continue
-            clean_url, source_name, _, _, tier = _extract_clean_shopee_from_json_payload(
+            raw_url, source_name, _, _, tier, penalty = _extract_clean_shopee_from_json_payload(
                 parsed_json, "shopee_state"
             )
-            if clean_url:
-                return clean_url, source_name, tier
+            if raw_url and source_name:
+                ranked_matches.append((penalty, tier, source_name, raw_url))
 
     # Strip <meta og:video / twitter:player> tags strictly before scanning inline JS text
     scrubbed_html = META_OG_VIDEO_STRIP_RE.sub("", body)
     for match in SHOPEE_JSON_VIDEO_FIELD_RE.finditer(scrubbed_html):
         raw_url = _normalize_external_url(match.group("url"))
-        if raw_url and not _is_watermarked_video_url(raw_url):
-            key_name = match.group("key").lower()
-            tier = 1 if "origin" in key_name else 2
-            tag = "shopee_state_origin_video_url" if tier == 1 else "shopee_state_video_url"
-            return raw_url, tag, tier
+        if not raw_url:
+            continue
+        penalty = _shopee_candidate_wm_penalty(raw_url)
+        if penalty is None:
+            continue
+        key_name = match.group("key").lower()
+        tier = 1 if "origin" in key_name else 2
+        tag = "shopee_state_origin_video_url" if tier == 1 else "shopee_state_video_url"
+        ranked_matches.append((penalty, tier, tag, raw_url))
 
     for match in CLEAN_SHOPEE_CDN_URL_RE.finditer(scrubbed_html):
         raw_url = _normalize_external_url(match.group(0))
-        if (
-            raw_url
-            and not _is_watermarked_video_url(raw_url)
-            and any(ext in raw_url.lower() for ext in (".mp4", "/file/", "/vod/", "mms"))
+        if not raw_url:
+            continue
+        penalty = _shopee_candidate_wm_penalty(raw_url)
+        if penalty is not None and any(
+            ext in raw_url.lower() for ext in (".mp4", "/file/", "/vod/", "mms")
         ):
-            return raw_url, "shopee_state_clean_cdn_url", 3
+            ranked_matches.append((penalty, 3, "shopee_state_clean_cdn_url", raw_url))
 
-    return None, None, 99
+    if not ranked_matches:
+        return None, None, 99, 99
+
+    ranked_matches.sort(key=lambda item: (item[0], item[1]))
+    best_penalty, best_tier, best_source, best_url = ranked_matches[0]
+    return best_url, best_source, best_tier, best_penalty
 
 
 async def _query_shopee_video_apis(
@@ -655,7 +747,7 @@ async def _query_shopee_video_apis(
         )
     )
     api_headers = {
-        "User-Agent": DESKTOP_USER_AGENT,
+        "User-Agent": MOBILE_USER_AGENT,
         "Referer": "https://sv.shopee.vn/",
         "Accept": "application/json",
     }
@@ -672,11 +764,11 @@ async def _query_shopee_video_apis(
             if resp.status_code != 200:
                 continue
             payload = resp.json()
-            clean_url, source_name, api_title, api_thumb, _ = (
+            raw_url, source_name, api_title, api_thumb, _, _ = (
                 _extract_clean_shopee_from_json_payload(payload, "shopee_api")
             )
-            if clean_url:
-                return clean_url, source_name, api_title, api_thumb
+            if raw_url:
+                return raw_url, source_name, api_title, api_thumb
         except Exception:
             continue
 
@@ -687,12 +779,13 @@ async def _resolve_shopee_target(
     client: httpx.AsyncClient,
     target_url: str,
 ) -> tuple[str, str]:
-    """Follow HTTP redirects (allow_redirects=True) and HTML/universal-link unwraps."""
+    """Follow HTTP redirects (allow_redirects=True) using mobile browser headers."""
     current_url = target_url
     last_body = ""
     headers = {
-        "User-Agent": DESKTOP_USER_AGENT,
+        "User-Agent": MOBILE_USER_AGENT,
         "Referer": "https://sv.shopee.vn/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
     }
 
@@ -728,7 +821,7 @@ async def _parse_shopee_video_no_watermark(
     client: httpx.AsyncClient,
     target_url: str,
 ) -> tuple[ParsedVideo | None, str, str, str | None]:
-    """Resolve Shopee short link, extract real video_id, and fetch origin/clean stream URL."""
+    """Resolve Shopee short link with mobile UA, extract JSON/API stream, probe clean CDN."""
     resolved_url = target_url
     title = "Shopee Video Affiliate"
     thumb: str | None = None
@@ -742,13 +835,14 @@ async def _parse_shopee_video_no_watermark(
         if image_match:
             thumb = html.unescape(image_match.group(1)).strip()
 
-        state_url, state_source, state_tier = _extract_shopee_from_html_state(body)
-        if state_url and state_source and state_tier == 1:
+        state_url, state_source, state_tier, state_penalty = _extract_shopee_from_html_state(body)
+        if state_url and state_source and state_tier == 1 and state_penalty == 0:
+            clean_url, _ = await _resolve_clean_shopee_cdn_url(client, state_url)
             return (
                 ParsedVideo(
                     title=title,
                     thumbnail_url=thumb,
-                    video_url=state_url,
+                    video_url=clean_url,
                     source=state_source,
                     resolved_url=resolved_url,
                 ),
@@ -760,12 +854,16 @@ async def _parse_shopee_video_no_watermark(
         ids = _extract_shopee_video_ids(resolved_url, body)
         api_url, api_source, api_title, api_thumb = await _query_shopee_video_apis(client, ids)
         if api_url and api_source:
+            clean_url, is_clean = await _resolve_clean_shopee_cdn_url(client, api_url)
+            chosen_source = (
+                f"{api_source}_stripped" if is_clean and clean_url != api_url else api_source
+            )
             return (
                 ParsedVideo(
                     title=api_title or title,
                     thumbnail_url=api_thumb or thumb,
-                    video_url=api_url,
-                    source=api_source,
+                    video_url=clean_url,
+                    source=chosen_source,
                     resolved_url=resolved_url,
                 ),
                 resolved_url,
@@ -774,12 +872,16 @@ async def _parse_shopee_video_no_watermark(
             )
 
         if state_url and state_source:
+            clean_url, is_clean = await _resolve_clean_shopee_cdn_url(client, state_url)
+            chosen_source = (
+                f"{state_source}_stripped" if is_clean and clean_url != state_url else state_source
+            )
             return (
                 ParsedVideo(
                     title=title,
                     thumbnail_url=thumb,
-                    video_url=state_url,
-                    source=state_source,
+                    video_url=clean_url,
+                    source=chosen_source,
                     resolved_url=resolved_url,
                 ),
                 resolved_url,
@@ -789,6 +891,7 @@ async def _parse_shopee_video_no_watermark(
     except Exception as exc:
         logger.warning("Shopee Video parser fallback triggered: %s", exc)
 
+    logger.info(f"Shopee extracted raw_url={target_url} clean_url={resolved_url}")
     return None, resolved_url, title, thumb
 
 
@@ -863,6 +966,12 @@ async def extract_video_no_watermark(
                 download_url = parsed_shopee.video_url
                 source = parsed_shopee.source
                 is_watermark_free = not _is_watermarked_video_url(download_url)
+                if not is_watermark_free:
+                    is_fallback = True
+                    notice = (
+                        "CDN Shopee Video chưa cho phép tải file gốc không hậu tố watermark "
+                        "(HEAD probe không trả về 200 video/mp4); trả về luồng dự phòng."
+                    )
             else:
                 is_fallback = True
                 download_url = resolved_url

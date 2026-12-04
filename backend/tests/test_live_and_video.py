@@ -445,3 +445,139 @@ async def test_video_download_proxy_streams_with_cdn_headers() -> None:
                 assert unauth.status_code == 401
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_shopee_next_data_strips_160000_and_wm_with_head_probe(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    user = _make_user(points=500, is_vip=True)
+    mock_db = AsyncMock()
+    mock_db.scalar = AsyncMock(return_value=user)
+    mock_db.add = MagicMock()
+    mock_db.flush = AsyncMock()
+
+    async def override_db() -> AsyncGenerator[AsyncMock, None]:
+        yield mock_db
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = lambda: user
+
+    captured_get_headers: list[dict[str, str]] = []
+    captured_head_urls: list[str] = []
+
+    next_data_json = (
+        '{"props":{"pageProps":{"item":{'
+        '"watermarkVideoUrl":"https://down-zl-sg.vod.susercontent.com/mms/bad_watermarked.mp4",'
+        '"videoUrl":"https://down-zl-sg.vod.susercontent.com/api/v4/11110103/mms/clip.1600005152.mp4"'
+        "}}}}"
+    )
+    shopee_page = MagicMock()
+    shopee_page.status_code = 200
+    shopee_page.url = "https://sv.shopee.vn/share-video?post_id=112233"
+    shopee_page.text = (
+        '<html><head>'
+        '<meta property="og:title" content="Review Shopee Sạch">'
+        '<meta property="og:video" content="https://cvf.shopee.vn/file/og_bad_wm.mp4">'
+        f'<script id="__NEXT_DATA__">{next_data_json}</script>'
+        "</head><body></body></html>"
+    )
+    api_403 = MagicMock()
+    api_403.status_code = 403
+
+    head_200 = MagicMock()
+    head_200.status_code = 200
+    head_200.headers = {"content-type": "video/mp4"}
+
+    async def _fake_get(
+        url: str,  # noqa: ARG001
+        headers: dict[str, str] | None = None,
+        **kwargs: object,  # noqa: ARG001
+    ) -> MagicMock:
+        if headers:
+            captured_get_headers.append(headers)
+        if len(captured_get_headers) == 1:
+            return shopee_page
+        return api_403
+
+    async def _fake_head(
+        url: str,
+        headers: dict[str, str] | None = None,  # noqa: ARG001
+        **kwargs: object,  # noqa: ARG001
+    ) -> MagicMock:
+        captured_head_urls.append(url)
+        return head_200
+
+    mock_http = AsyncMock()
+    mock_http.get = AsyncMock(side_effect=_fake_get)
+    mock_http.head = AsyncMock(side_effect=_fake_head)
+    mock_http.__aenter__ = AsyncMock(return_value=mock_http)
+    mock_http.__aexit__ = AsyncMock(return_value=False)
+
+    caplog.set_level("INFO")
+    try:
+        with patch("app.routers.video.httpx.AsyncClient", return_value=mock_http):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+                res = await ac.post(
+                    "/api/video/extract",
+                    json={"url": "https://vn.shp.ee/short99"},
+                )
+        assert res.status_code == 200
+        body = res.json()
+        expected_clean = "https://down-zl-sg.vod.susercontent.com/api/v4/11110103/mms/clip.mp4"
+        assert body["download_url"] == expected_clean
+        assert body["is_watermark_free"] is True
+        assert body["is_fallback"] is False
+        assert captured_head_urls == [expected_clean]
+        assert "iPhone" in captured_get_headers[0].get("User-Agent", "")
+        assert any(
+            "Shopee extracted "
+            "raw_url=https://down-zl-sg.vod.susercontent.com/api/v4/11110103/mms/"
+            "clip.1600005152.mp4 "
+            f"clean_url={expected_clean}" in rec.message
+            for rec in caplog.records
+        )
+
+        # Case 2: _wm.mp4 when HEAD fails (404) must remain is_watermark_free=False
+        captured_get_headers.clear()
+        captured_head_urls.clear()
+        wm_page = MagicMock()
+        wm_page.status_code = 200
+        wm_page.url = "https://sv.shopee.vn/share-video?post_id=445566"
+        wm_page.text = (
+            '<script id="__NEXT_DATA__">{"playUrl":"https://cvf.shopee.vn/file/vid_wm.mp4"}'
+            "</script>"
+        )
+        head_404 = MagicMock()
+        head_404.status_code = 404
+        head_404.headers = {}
+
+        async def _fake_get_wm(
+            url: str,  # noqa: ARG001
+            headers: dict[str, str] | None = None,
+            **kwargs: object,  # noqa: ARG001
+        ) -> MagicMock:
+            if headers:
+                captured_get_headers.append(headers)
+            return wm_page if len(captured_get_headers) == 1 else api_403
+
+        mock_http_wm = AsyncMock()
+        mock_http_wm.get = AsyncMock(side_effect=_fake_get_wm)
+        mock_http_wm.head = AsyncMock(return_value=head_404)
+        mock_http_wm.__aenter__ = AsyncMock(return_value=mock_http_wm)
+        mock_http_wm.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("app.routers.video.httpx.AsyncClient", return_value=mock_http_wm):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+                res2 = await ac.post(
+                    "/api/video/extract",
+                    json={"url": "https://vn.shp.ee/wm99"},
+                )
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["is_watermark_free"] is False
+        assert body2["is_fallback"] is True
+        assert body2["download_url"] == "https://cvf.shopee.vn/file/vid_wm.mp4"
+        assert body2["proxy_download_url"] is None
+    finally:
+        app.dependency_overrides.clear()

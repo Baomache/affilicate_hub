@@ -99,6 +99,8 @@ export function CommissionLookupPage() {
               type="url"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
+              onClear={() => setUrlInput("")}
+              clearLabel="Xóa link"
               placeholder="VD: https://shopee.vn/...-i.123456.987654321 hoặc https://s.shopee.vn/..."
               required
             />

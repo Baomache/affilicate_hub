@@ -10,6 +10,7 @@ import {
   Save,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
@@ -514,15 +515,28 @@ export function LiveCartPage() {
         </CardHeader>
         <CardContent>
           <form onSubmit={handleBulkAddUrls} className="space-y-3">
-            <textarea
-              value={bulkUrlsText}
-              onChange={(e) => setBulkUrlsText(e.target.value)}
-              rows={4}
-              placeholder={
-                "Dán mỗi dòng 1 link Shopee (hỗ trợ cả s.shopee.vn, shopee.vn/product/...)...\nhttps://shopee.vn/product/123456/987654321\nhttps://s.shopee.vn/abcXYZ"
-              }
-              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
+            <div className="relative">
+              <textarea
+                value={bulkUrlsText}
+                onChange={(e) => setBulkUrlsText(e.target.value)}
+                rows={4}
+                placeholder={
+                  "Dán mỗi dòng 1 link Shopee (hỗ trợ cả s.shopee.vn, shopee.vn/product/...)...\nhttps://shopee.vn/product/123456/987654321\nhttps://s.shopee.vn/abcXYZ"
+                }
+                className="w-full rounded-md border border-input bg-background px-3 py-2 pr-8 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+              {bulkUrlsText ? (
+                <button
+                  type="button"
+                  onClick={() => setBulkUrlsText("")}
+                  className="absolute right-2 top-2 rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  aria-label="Xóa danh sách link"
+                  title="Xóa nhanh"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              ) : null}
+            </div>
             <div className="grid gap-3 sm:grid-cols-3">
               <Input
                 value={defaultSaleNote}

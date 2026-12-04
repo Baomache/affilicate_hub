@@ -55,6 +55,8 @@ export function CleanLinkPage() {
               type="url"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
+              onClear={() => setUrlInput("")}
+              clearLabel="Xóa link"
               placeholder="VD: https://s.shopee.vn/... hoặc https://vt.tiktok.com/..."
               required
             />

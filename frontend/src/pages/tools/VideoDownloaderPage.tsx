@@ -88,6 +88,8 @@ export function VideoDownloaderPage() {
               type="url"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
+              onClear={() => setUrlInput("")}
+              clearLabel="Xóa link"
               placeholder="VD: https://vt.tiktok.com/... hoặc https://sv.shopee.vn/..."
               required
             />
